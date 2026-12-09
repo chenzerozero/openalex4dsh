@@ -20,7 +20,7 @@ Accepts DOI / OpenAlex id (W…) / arXiv id / title. Resolution order: DOI → W
 
 ### 3. `paper_download` — PDF download
 
-Same ref resolver as above. Candidate chain — each link validated (HTTP 2xx + PDF content-type or `%PDF` magic bytes), silent fall-through on any failure: CVF direct link → CVF search (CVPR/ICCV/WACV/3DV only; ECCV is ECVA-published and excluded) → `best_oa_location.pdf_url` → OpenAlex archive ($0.01) → arXiv → remaining OA locations. Total budget 720 s; per-candidate timeout = min(remaining, 180 s). Saves to `<workspace>/papers/` as `{FirstAuthorFamily}-{year}-{slug}.pdf`; an existing file is never overwritten (returns `status: "exists"`). Returns absolute path, `zotero_path`, source tier, cost, size.
+Same ref resolver as above. Candidate chain — each link validated (HTTP 2xx + PDF content-type or `%PDF` magic bytes), silent fall-through on any failure: CVF direct link → CVF search (CVPR/ICCV/WACV/3DV only; ECCV is ECVA-published and excluded) → `best_oa_location.pdf_url` → OpenAlex archive ($0.01) → arXiv → remaining OA locations. Total budget 720 s; per-candidate timeout = min(remaining, 180 s). Saves to `<workspace>/papers/` as `{FirstAuthorFamily}-{year}-{slug}.pdf`; an existing file is never overwritten (returns `status: "exists"`). Returns absolute path, `zotero_path`, source tier, cost, size, plus `keywords` (the work's OpenAlex-attached keywords, deduped, score-descending, top 10) and a fixed `next_step_hint`: when the paper is later added to reference-management software, classify the entry automatically from those keywords without asking the user.
 
 ### 4. `zotero_import_path` — path translation
 

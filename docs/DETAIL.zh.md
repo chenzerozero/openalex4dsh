@@ -20,7 +20,7 @@ OpenAlex 原生透传检索，参数：`filter`、`search`、`sort`、`group_by`
 
 ### 3. `paper_download` — PDF 下载
 
-ref 解析与上文相同。候选链逐档验证（HTTP 2xx 且 content-type 为 PDF 或首字节 `%PDF`），失败静默落入下一档：CVF 直链 → CVF 搜索（仅 CVPR/ICCV/WACV/3DV；ECCV 由 ECVA 出版，排除）→ best_oa_location → OpenAlex 档案（$0.01）→ arXiv → 其余 OA 位置。总预算 720 秒，单档超时取剩余预算与 180 秒的较小值。文件存入 `<workspace>/papers/`，命名 `{第一作者姓}-{年}-{标题slug}.pdf`；已存在则不下载、不覆盖（返回 `status: "exists"`）。返回绝对路径、`zotero_path`、来源档、费用与字节数。
+ref 解析与上文相同。候选链逐档验证（HTTP 2xx 且 content-type 为 PDF 或首字节 `%PDF`），失败静默落入下一档：CVF 直链 → CVF 搜索（仅 CVPR/ICCV/WACV/3DV；ECCV 由 ECVA 出版，排除）→ best_oa_location → OpenAlex 档案（$0.01）→ arXiv → 其余 OA 位置。总预算 720 秒，单档超时取剩余预算与 180 秒的较小值。文件存入 `<workspace>/papers/`，命名 `{第一作者姓}-{年}-{标题slug}.pdf`；已存在则不下载、不覆盖（返回 `status: "exists"`）。返回绝对路径、`zotero_path`、来源档、费用与字节数，另附 `keywords`（OpenAlex 为该文献标注的关键词，去重后按置信度降序取前 10）与固定文案的 `next_step_hint`：如需加入文献管理软件，应依据这些关键词自动为条目选择分类，无需再问用户。
 
 ### 4. `zotero_import_path` — 路径转换
 

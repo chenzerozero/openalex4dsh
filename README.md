@@ -18,7 +18,7 @@ export BibTeX, and resolve entities — plus translate file paths for Zotero on 
 | --- | --- |
 | `paper_search` | Search OpenAlex works with filters, grouping, and paging. |
 | `paper_details` | Deep dive on one work (DOI / OpenAlex id / arXiv / title): metadata, abstract, citing & referenced works, PDF sources, version lineage. |
-| `paper_download` | Download a paper's PDF into `<workspace>/papers/`. Tries CVF open access first for CVF-hosted conferences, then the OpenAlex OA archive, other OA locations, then arXiv. Never overwrites an existing file. |
+| `paper_download` | Download a paper's PDF into `<workspace>/papers/`. Tries CVF open access first for CVF-hosted conferences, then the OpenAlex OA archive, other OA locations, then arXiv. Never overwrites an existing file. Results also carry the work's OpenAlex keywords and a fixed `next_step_hint` telling the agent to auto-classify the entry from those keywords if it later imports the paper into reference-management software. |
 | `paper_bibtex` | Generate BibTeX for 1–50 DOIs / OpenAlex ids, with optional Crossref enrichment. |
 | `entity_lookup` | Resolve OpenAlex authors / venues / publishers / institutions by name, or fetch a profile by id. |
 | `zotero_import_path` | Convert a local file path (e.g. a downloaded PDF) into a path the Zotero host can read (WSL → UNC). |

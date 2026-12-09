@@ -1214,24 +1214,47 @@ const DOWNLOAD_PARAMETERS = {
 		ref: {
 			type: "string",
 			description: "Work reference: DOI (10.…), OpenAlex id (W…), arXiv id, or paper title — same resolution as paper_details."
+		},
+		wait_ms: {
+			type: "number",
+			description: "Foreground wait bound in ms (≥ 0): wait this long for the download result. When the result lands in time it returns in the normal shape; otherwise the download continues in a background job and the running shape ({status: \"running\", job_id, hint}) returns immediately."
+		},
+		background: {
+			type: "boolean",
+			description: "True: do not wait at all — start the download in a background job and return the running shape ({status: \"running\", job_id, hint}) immediately. Overrides wait_ms."
 		}
 	},
 	required: ["ref"]
 };
 
 const DOWNLOAD_OUTPUT = {
-	type: "object",
-	properties: {
-		status: { type: "string", enum: ["downloaded", "exists"] },
-		path: { type: "string" },
-		zotero_path: { type: "string" },
-		source: { type: "string" },
-		cost_usd: { type: "number" },
-		bytes: { type: "integer" },
-		title: { type: "string" },
-		doi: { type: "string" }
-	},
-	required: ["status", "path"]
+	oneOf: [
+		{
+			type: "object",
+			properties: {
+				status: { type: "string", enum: ["downloaded", "exists"] },
+				path: { type: "string" },
+				zotero_path: { type: "string" },
+				source: { type: "string" },
+				cost_usd: { type: "number" },
+				bytes: { type: "integer" },
+				title: { type: "string" },
+				doi: { type: "string" },
+				keywords: { type: "array", items: { type: "string" } },
+				next_step_hint: { type: "string" }
+			},
+			required: ["status", "path"]
+		},
+		{
+			type: "object",
+			properties: {
+				status: { type: "string", enum: ["running"] },
+				job_id: { type: "string" },
+				hint: { type: "string" }
+			},
+			required: ["status", "job_id", "hint"]
+		}
+	]
 };
 
 /** Slug for the download filename: lowercase, dashes, ≤60 chars on a word boundary. */
@@ -1345,7 +1368,41 @@ async function tryDownloadPdf(attempt, exec, timeoutMs = DOWNLOAD_TIMEOUT_MS) {
 	}
 }
 
+/** Fixed reminder attached to every paper_download result: if the agent
+ * later files this paper into reference-management software, it should pick
+ * the entry's classification automatically from the paper's keywords. */
+const DOWNLOAD_NEXT_STEP_HINT = "If this paper is later added to reference-management software (e.g. imported into Zotero via the zotero MCP tools), automatically choose its classification (tags or collection) based on the keywords above — decide yourself; no need to ask the user.";
+
+/** The keywords OpenAlex attaches to the work, best-first, deduped, as plain
+ * strings (top 10). Empty array when the record carries none. */
+function extractKeywords(work) {
+	const entries = Array.isArray(work?.keywords) ? work.keywords : [];
+	const seen = new Set();
+	const scored = [];
+	for (const entry of entries) {
+		const name = typeof entry?.display_name === "string" ? entry.display_name.trim() : "";
+		if (name === "" || seen.has(name.toLowerCase())) continue;
+		seen.add(name.toLowerCase());
+		scored.push({ name, score: typeof entry?.score === "number" ? entry.score : 0 });
+	}
+	scored.sort((a, b) => b.score - a.score);
+	return scored.slice(0, 10).map((item) => item.name);
+}
+
+/** Merge the categorization reminder + OpenAlex keywords into a download
+ * record; applied to every terminal shape (exists / downloaded / job result). */
+function withCategorization(record, work) {
+	return {
+		...record,
+		keywords: extractKeywords(work),
+		next_step_hint: DOWNLOAD_NEXT_STEP_HINT
+	};
+}
+
 function renderPaperDownload(value) {
+	if (value.status === "running") {
+		return [{ type: "text", text: `⏳ 后台下载已启动（job ${value.job_id}）——完成会自动通知` }];
+	}
 	const lines = [];
 	lines.push(value.status === "exists" ? "PDF already on disk — nothing downloaded." : "PDF downloaded.");
 	lines.push(`path: ${value.path}`);
@@ -1356,28 +1413,38 @@ function renderPaperDownload(value) {
 		lines.push(`source: ${value.source}${value.cost_usd > 0 ? ` (cost $${value.cost_usd.toFixed(2)})` : " (free)"}`);
 		lines.push(`size: ${String(value.bytes)} bytes`);
 	}
+	if (Array.isArray(value.keywords) && value.keywords.length > 0) {
+		lines.push(`keywords: ${value.keywords.join(", ")}`);
+	}
+	if (typeof value.next_step_hint === "string" && value.next_step_hint !== "") {
+		lines.push(`hint: ${value.next_step_hint}`);
+	}
 	lines.push(`work: ${value.title === "" ? "(untitled)" : value.title}${value.doi !== "" ? ` — doi:${value.doi}` : ""}`);
 	return [{ type: "text", text: lines.join("\n") }];
 }
 
-async function executePaperDownload(ctx, args, exec) {
-	const startedAt = Date.now();
-	const apiKey = await resolveApiKey(ctx);
-	const ref = str(args.ref);
-	const resolved = await resolveWork(ref, apiKey);
-	if (resolved.ambiguous !== undefined) {
-		const candidates = resolved.ambiguous.map((candidate) => `${candidate.title} (${candidate.openalex_id})`).join("; ");
-		throw new Error(`ref is ambiguous; pass the exact OpenAlex id or DOI. Candidates: ${candidates}`);
+/** Thrown inside the chain when a background job's abort signal fires; the
+ * job runner maps it to a killed outcome. The foreground never passes a
+ * signal, so it never sees this. */
+class DownloadCancelledError extends Error {
+	constructor() {
+		super("download cancelled");
 	}
-	const work = resolved.work;
-	const title = str(work.title ?? work.display_name);
-	const doi = bareDoi(work.doi);
-	const baseDir = await resolveBaseDir(ctx, exec);
-	const papersDir = path.join(baseDir, "papers");
-	const target = path.join(papersDir, pdfFileName(work));
-	if (await fileExists(target)) {
-		return { status: "exists", path: target, zotero_path: toZoteroVisiblePath(target), title, doi };
-	}
+}
+
+/**
+ * Download candidate chain shared by the inline foreground call and the
+ * background job: CVF links already on the record first, otherwise a
+ * best-effort open-access search, then the buildDownloadAttempts order.
+ * First success writes the file and returns the downloaded record;
+ * otherwise the terminal error throws (no source / time budget exhausted /
+ * every candidate failed). `startedAt` anchors the DOWNLOAD_TIME_BUDGET_MS
+ * clock — the foreground passes the call start, the background job the job's
+ * own start. When `signal` aborts, the chain stops at the next candidate
+ * boundary. `job` (background only, a JobHandle) receives one short log line
+ * per candidate attempt and a live progress line.
+ */
+async function runDownloadChain({ work, apiKey, title, doi, papersDir, target, exec, startedAt, signal, job }) {
 	// CVF tier: links already on the record win outright; only when the record
 	// carries none does the open-access search run, and only for CVF venues.
 	const cvfLinks = collectCvfLinks(work);
@@ -1397,7 +1464,14 @@ async function executePaperDownload(ctx, args, exec) {
 	}
 	const failures = [];
 	let budgetExhausted = false;
-	for (const attempt of attempts) {
+	for (const [index, attempt] of attempts.entries()) {
+		if (signal != null && signal.aborted) {
+			throw new DownloadCancelledError();
+		}
+		if (job != null) {
+			job.updateProgress(`tier ${String(index + 1)}/${String(attempts.length)}`);
+			job.append(`${attempt.source}: trying (${String(index + 1)}/${String(attempts.length)})`, { channel: "log" });
+		}
 		const remaining = DOWNLOAD_TIME_BUDGET_MS - (Date.now() - startedAt);
 		if (remaining <= 0) {
 			budgetExhausted = true;
@@ -1422,11 +1496,108 @@ async function executePaperDownload(ctx, args, exec) {
 			};
 		}
 		failures.push(`${attempt.source}: ${outcome.reason}`);
+		if (job != null) {
+			const next = attempts[index + 1];
+			job.append(`${attempt.source}: ${outcome.reason}${next === undefined ? "" : ` → ${next.source}`}`, { channel: "log" });
+		}
 	}
 	if (budgetExhausted) {
 		throw new Error(`download failed — time budget exhausted: ${failures.join("; ")}`);
 	}
 	throw new Error(`download failed — every candidate was tried: ${failures.join("; ")}`);
+}
+
+async function executePaperDownload(ctx, args, exec) {
+	const startedAt = Date.now();
+	const apiKey = await resolveApiKey(ctx);
+	const ref = str(args.ref);
+	const resolved = await resolveWork(ref, apiKey);
+	if (resolved.ambiguous !== undefined) {
+		const candidates = resolved.ambiguous.map((candidate) => `${candidate.title} (${candidate.openalex_id})`).join("; ");
+		throw new Error(`ref is ambiguous; pass the exact OpenAlex id or DOI. Candidates: ${candidates}`);
+	}
+	const work = resolved.work;
+	const title = str(work.title ?? work.display_name);
+	const doi = bareDoi(work.doi);
+	const baseDir = await resolveBaseDir(ctx, exec);
+	const papersDir = path.join(baseDir, "papers");
+	const target = path.join(papersDir, pdfFileName(work));
+	if (await fileExists(target)) {
+		return withCategorization({ status: "exists", path: target, zotero_path: toZoteroVisiblePath(target), title, doi }, work);
+	}
+	// Front-stage decisions stay on the tool call in every mode; only the
+	// chain itself moves into a background job when asked for.
+	const background = args.background === true;
+	const waitMs = background || typeof args.wait_ms !== "number" ? 0 : args.wait_ms;
+	if (!background && typeof args.wait_ms !== "number") {
+		return withCategorization(await runDownloadChain({ work, apiKey, title, doi, papersDir, target, exec, startedAt }), work);
+	}
+	const jobId = ctx.jobs.start({
+		kind: "paper-download",
+		label: `PDF download: ${(title === "" ? ref : title).slice(0, 60)}`,
+		...(exec.agent === undefined ? {} : { owner: exec.agent.id }),
+		run(job) {
+			const controller = new AbortController();
+			let cancelReason = "";
+			const done = runDownloadChain({
+				work,
+				apiKey,
+				title,
+				doi,
+				papersDir,
+				target,
+				exec: { ...exec, signal: controller.signal },
+				startedAt: Date.now(),
+				signal: controller.signal,
+				job
+			}).then(
+				(record) => {
+					const final = withCategorization(record, work);
+					return { status: "completed", detail: `saved to ${final.path}`, result: JSON.stringify(final) };
+				},
+				(error) => {
+					if (error instanceof DownloadCancelledError) {
+						return { status: "killed", detail: cancelReason === "" ? "cancelled" : cancelReason };
+					}
+					return { status: "failed", detail: error instanceof Error ? error.message : String(error) };
+				}
+			);
+			return {
+				cancel: (reason) => {
+					cancelReason = typeof reason === "string" ? reason : "";
+					controller.abort();
+				},
+				done
+			};
+		}
+	});
+	const owner = exec.agent?.id;
+	let view = ctx.jobs.get(jobId, owner);
+	if (!background && waitMs > 0) {
+		try {
+			view = await ctx.jobs.wait(jobId, waitMs, owner);
+		} catch {
+			view = ctx.jobs.get(jobId, owner);
+		}
+	}
+	if (view.status === "completed") {
+		const { result } = ctx.jobs.read(jobId, owner);
+		if (typeof result !== "string") {
+			throw new Error("download completed but recorded no result");
+		}
+		return JSON.parse(result);
+	}
+	if (view.status === "failed") {
+		throw new Error(view.detail ?? "download failed");
+	}
+	if (view.status === "killed") {
+		throw new Error(view.detail ?? "cancelled");
+	}
+	return {
+		status: "running",
+		job_id: jobId,
+		hint: "下载已转入后台；完成时会自动通知，也可用 job_output 读取进度、job_kill 取消。"
+	};
 }
 
 /* ------------------------------------------------------------------ */
@@ -2043,7 +2214,7 @@ function apply(ctx) {
 
 	ctx.tools.register({
 		name: "paper_download",
-		description: "Resolve a work (same ref rules as paper_details: DOI, OpenAlex id, arXiv id, or title) and download its PDF into <workspace>/papers/{FirstAuthorFamily}-{year}-{slug}.pdf. Candidate chain, first success wins: CVF direct link (thecvf.com) → CVF open-access search hit → best OA location → OpenAlex OA archive ($0.01) → arXiv → remaining OA locations; every candidate is validated as a real PDF, and the whole run is capped by a wall-clock budget. An existing target file is never overwritten (status \"exists\"). Returns the absolute path, a zotero_path (WSL UNC form for the Windows-side Zotero), source, cost, and byte size.",
+		description: "Resolve a work (same ref rules as paper_details: DOI, OpenAlex id, arXiv id, or title) and download its PDF into <workspace>/papers/{FirstAuthorFamily}-{year}-{slug}.pdf. Candidate chain, first success wins: CVF direct link (thecvf.com) → CVF open-access search hit → best OA location → OpenAlex OA archive ($0.01) → arXiv → remaining OA locations; every candidate is validated as a real PDF, and the whole run is capped by a wall-clock budget. An existing target file is never overwritten (status \"exists\"). Returns the absolute path, a zotero_path (WSL UNC form for the Windows-side Zotero), source, cost, and byte size, plus the work's OpenAlex keywords and a fixed next_step_hint reminding the agent to auto-classify the entry by keywords when it later imports the paper into reference-management software. Supports background:true or wait_ms:N: the call returns immediately with {status: \"running\", job_id} while the download continues in a background job — completion notifies the session automatically, job_output reads progress, and job_kill cancels.",
 		parameters: DOWNLOAD_PARAMETERS,
 		output: { schema: DOWNLOAD_OUTPUT, render: (_args, value) => renderPaperDownload(value) },
 		// Budget-bounded loop (DOWNLOAD_TIME_BUDGET_MS = 720s) plus headroom for
@@ -2088,6 +2259,6 @@ function apply(ctx) {
 	});
 }
 
-const inject = ["tools"];
+const inject = ["tools", "jobs"];
 
 export { apply, inject };

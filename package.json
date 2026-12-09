@@ -1,6 +1,6 @@
 {
   "name": "openalex4dsh",
-  "version": "0.2.2",
+  "version": "0.2.4",
   "type": "module",
   "description": "DSH plugin for OpenAlex academic workflows: paper search, single-work deep dive, PDF download (CVF-first), BibTeX export, entity lookup, and Zotero-visible path translation.",
   "keywords": [
