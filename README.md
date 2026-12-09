@@ -1,5 +1,7 @@
 # OpenAlex4DSH
 
+[![npm version](https://img.shields.io/npm/v/openalex4dsh.svg)](https://www.npmjs.com/package/openalex4dsh)
+
 A [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) plugin that brings OpenAlex
 academic workflows into your agent: search papers, inspect a single work, download PDFs,
 export BibTeX, and resolve entities — plus translate file paths for Zotero on Windows/WSL.
@@ -20,8 +22,10 @@ export BibTeX, and resolve entities — plus translate file paths for Zotero on 
 
 ## Install
 
-In the DSH **Plugin Manager**, use *Add plugin* and point at this package directory —
-or install the published npm package `openalex4dsh` into your DSH profile.
+Published on npm as **[openalex4dsh](https://www.npmjs.com/package/openalex4dsh)**.
+
+In the DSH **Plugin Manager**, use *Add plugin* and point at the package directory —
+or install the published npm package into your DSH profile and enable it there.
 
 ## Configure
 
