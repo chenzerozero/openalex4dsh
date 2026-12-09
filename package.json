@@ -1,0 +1,50 @@
+{
+  "name": "openalex4dsh",
+  "version": "2.2.0",
+  "type": "module",
+  "description": "DSH plugin for OpenAlex academic workflows: paper search, single-work deep dive, PDF download (CVF-first), BibTeX export, entity lookup, and Zotero-visible path translation.",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "openalex",
+    "academic",
+    "papers",
+    "bibtex",
+    "zotero",
+    "cvf"
+  ],
+  "license": "MIT",
+  "author": "chenchangfeng",
+  "engines": {
+    "node": ">=18"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-api-remotes"
+      ]
+    }
+  }
+}

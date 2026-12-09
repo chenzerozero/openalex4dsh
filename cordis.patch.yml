@@ -1,0 +1,4 @@
+- insert:
+    - id: paper-import
+      name: 'openalex4dsh'
+      config: {}

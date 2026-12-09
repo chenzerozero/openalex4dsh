@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "OpenAlex4DSH",
+    "description": "OpenAlex 学术检索工作流：论文检索 / 单篇深查 / PDF 下载 / BibTeX 导出 / 实体查询 / Zotero 可读路径转换（WSL→UNC）；Zotero 入库由 zotero MCP 工具完成，插件不直接写 Zotero。设置页可填 OpenAlex API key 并查看 Zotero MCP 连通状态。",
+    "detail": "docs/DETAIL.md"
+  }
+}
