@@ -24,6 +24,10 @@ export BibTeX, and resolve entities — plus translate file paths for Zotero on 
 
 Published on npm as **[openalex4dsh](https://www.npmjs.com/package/openalex4dsh)**.
 
+```bash
+dsh plugin --profile web add openalex4dsh
+```
+
 In the DSH **Plugin Manager**, use *Add plugin* and point at the package directory —
 or install the published npm package into your DSH profile and enable it there.
 
@@ -43,3 +47,7 @@ or install the published npm package into your DSH profile and enable it there.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## 收录声明
+
+本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。
