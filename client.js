@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: '@local/paper-import',
+  id: 'openalex4dsh',
   factory(require) {
     const React = require('react');
     const jsx = require('react/jsx-runtime');
@@ -260,7 +260,6 @@ window.__ModuleLoader__.load({
       return jsx.jsxs('div', {
         style: { display: 'flex', flexDirection: 'column', gap: 10 },
         children: [
-          jsx.jsx('p', { style: styles.desc, children: t('description') }),
           jsx.jsxs('div', { style: styles.wrap, children: [
             jsx.jsxs('div', { style: styles.head, children: [
               jsx.jsx('label', {
@@ -351,7 +350,7 @@ window.__ModuleLoader__.load({
       const api = createApi(ctx);
       ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
         name: 'plugins.bundle.config',
-        key: '@local/paper-import',
+        key: 'openalex4dsh',
         locale: NS,
         inject: () => ({
           readStatus: api.readStatus,

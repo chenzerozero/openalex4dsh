@@ -45,7 +45,7 @@ or install the published npm package into your DSH profile and enable it there.
 
 - PDF download order: CVF direct link → CVF search → best OA location → OpenAlex OA
   archive ($0.01) → arXiv → remaining OA locations. The first valid PDF wins.
-- Full behavior, parameters, and limits: see [`docs/DETAIL.md`](docs/DETAIL.md) (Chinese).
+- Full behavior, parameters, and limits: see [`docs/DETAIL.en.md`](docs/DETAIL.en.md) (English) / [`docs/DETAIL.zh.md`](docs/DETAIL.zh.md)（中文）.
 
 ## Example output (真实输出)
 
