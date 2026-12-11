@@ -2,3 +2,25 @@
     - id: paper-import
       name: 'openalex4dsh'
       config: {}
+
+# Vendored Zotero MCP server (ZCode zotero plugin 0.2.1, MIT — see
+# vendor/zotero-mcp/VENDORED.md), mounted as a second MCP server so its
+# tools appear as mcp__openalex4zotero_stdio__* and paper_download
+# save_to_zotero can bind to add_item. stdio transport; the script path is
+# resolved from the DSH home so no absolute path is baked in. Requires
+# Zotero running with the local API enabled (read: Zotero 7+, write: 8+).
+#
+# The command is dsh-bridge.mjs, a thin stdio multiplexer (see its header):
+# it owns the single server.mjs instance and exposes a token-authenticated
+# local HTTP IPC so openalex4dsh's right-sidebar panel can issue tools/call
+# and resources/read against the SAME instance (shared highlight state).
+# Rollback: swap the arg back to 'server.mjs' to drop the panel data plane.
+- insert:
+    - id: mcp-zotero-ext
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: openalex4zotero_stdio
+        transport: stdio
+        command: node
+        args:
+          - !!js dshHomePath('plugin-packs', 'openalex4dsh', 'vendor', 'zotero-mcp', 'dsh-bridge.mjs')

@@ -8,3 +8,8 @@ dist/
 coverage/
 .npm
 *.tgz
+
+# openalex4dsh runtime state (never commit; .zotero-data holds the Zotero write key)
+vendor/zotero-mcp/.runtime-zotero-bridge.json
+vendor/zotero-mcp/.zotero-import/
+vendor/zotero-mcp/.zotero-data/

@@ -1,23 +1,28 @@
 {
   "name": "openalex4dsh",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "type": "module",
-  "description": "DSH plugin for OpenAlex academic workflows: paper search, single-work deep dive, PDF download (CVF-first), BibTeX export, entity lookup, and Zotero-visible path translation.",
+  "description": "DSH plugin for academic workflows: OpenAlex + OpenReview paper search, single-work deep dive, PDF download (CVF-first, arXiv, OpenReview), Zotero filing and a right-sidebar reader panel, BibTeX export, entity lookup, Zotero item retyping, and Zotero-visible path translation.",
   "keywords": [
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
     "openalex",
+    "openreview",
     "academic",
     "papers",
     "bibtex",
     "zotero",
+    "mcp",
     "cvf"
   ],
   "license": "MIT",
   "author": "chenchangfeng",
   "engines": {
     "node": ">=18"
+  },
+  "dependencies": {
+    "pdfjs-dist": "6.3.289"
   },
   "exports": {
     ".": "./index.js",
@@ -29,9 +34,17 @@
     "index.js",
     "client.js",
     "cordis.patch.yml",
+    "README.md",
+    "README.zh.md",
     "locale/*.json",
     "docs",
-    "icon.svg"
+    "icon.svg",
+    "vendor/zotero-mcp/server.mjs",
+    "vendor/zotero-mcp/dsh-bridge.mjs",
+    "vendor/zotero-mcp/ui/panel.html",
+    "vendor/zotero-mcp/THIRD_PARTY_NOTICES.txt",
+    "vendor/zotero-mcp/LICENSE",
+    "vendor/zotero-mcp/VENDORED.md"
   ],
   "dsh": {
     "bundle": {
@@ -43,6 +56,8 @@
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-shortcuts",
         "@deepseek-ai/dsh-api-remotes"
       ]
     }

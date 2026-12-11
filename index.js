@@ -1,7 +1,9 @@
 import path from "node:path";
-import { access, mkdir, writeFile } from "node:fs/promises";
-import { readFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import os from "node:os";
+import { access, copyFile, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { readFileSync, statSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 const API_ROOT = "https://api.openalex.org";
 const CONTENT_ROOT = "https://content.openalex.org";
@@ -1222,6 +1224,14 @@ const DOWNLOAD_PARAMETERS = {
 		background: {
 			type: "boolean",
 			description: "True: do not wait at all — start the download in a background job and return the running shape ({status: \"running\", job_id, hint}) immediately. Overrides wait_ms."
+		},
+		save_to_zotero: {
+			type: "boolean",
+			description: "True: after the download succeeds, file the paper into Zotero through the bundled Zotero MCP server (add_item with the local PDF attached). The local copy in papers/ is always kept as cache. Works for the exists path too. The save outcome lands in the zotero field of the result; a failed save never fails the download."
+		},
+		zotero_collection: {
+			type: "string",
+			description: "Optional collection key or name (\"Parent/Child\" for nested) to file the item into. Only meaningful with save_to_zotero."
 		}
 	},
 	required: ["ref"]
@@ -1241,7 +1251,17 @@ const DOWNLOAD_OUTPUT = {
 				title: { type: "string" },
 				doi: { type: "string" },
 				keywords: { type: "array", items: { type: "string" } },
-				next_step_hint: { type: "string" }
+				next_step_hint: { type: "string" },
+				zotero: {
+					type: "object",
+					description: "Present when save_to_zotero was requested. ok=true carries item_key (may be empty); ok=false carries the error text. A failed save does not fail the download.",
+					properties: {
+						ok: { type: "boolean" },
+						item_key: { type: "string" },
+						error: { type: "string" }
+					},
+					required: ["ok"]
+				}
 			},
 			required: ["status", "path"]
 		},
@@ -1419,8 +1439,234 @@ function renderPaperDownload(value) {
 	if (typeof value.next_step_hint === "string" && value.next_step_hint !== "") {
 		lines.push(`hint: ${value.next_step_hint}`);
 	}
+	if (value.zotero != null && typeof value.zotero === "object") {
+		lines.push(
+			value.zotero.ok === true
+				? `zotero: saved${typeof value.zotero.item_key === "string" && value.zotero.item_key !== "" ? ` (item ${value.zotero.item_key})` : ""} — local copy kept as cache`
+				: `zotero: FAILED — ${typeof value.zotero.error === "string" ? value.zotero.error : "unknown error"} (local copy intact; retry via the mcp__openalex4zotero_stdio__* tools)`
+		);
+	}
 	lines.push(`work: ${value.title === "" ? "(untitled)" : value.title}${value.doi !== "" ? ` — doi:${value.doi}` : ""}`);
 	return [{ type: "text", text: lines.join("\n") }];
+}
+
+/* ------------------------------------------------------------------ */
+/* Zotero save — program binding onto the bundled MCP server          */
+/* ------------------------------------------------------------------ */
+
+/** The vendored Zotero MCP server's add_item tool, registered by this
+ * package's cordis.patch.yml under serverName openalex4zotero_stdio. Called
+ * as a program binding on the host tool registry, so the running MCP
+ * instance and its write-authorization state are reused; nothing here talks
+ * to the Zotero local API directly. */
+const ZOTERO_ADD_ITEM_TOOL = "mcp__openalex4zotero_stdio__add_item";
+
+/** OpenAlex "type" → Zotero itemType for the metadata fallback path. */
+function zoteroItemType(work) {
+	switch (workType(work)) {
+		// OpenAlex types are hyphenated ("book-chapter", "conference-paper");
+		// the case below was missing, so every conference paper fell through to
+		// journalArticle and its venue went to publicationTitle.
+		case "conference-paper":
+			return "conferencePaper";
+		case "book":
+			return "book";
+		case "book-chapter":
+			return "bookSection";
+		case "preprint":
+			return "preprint";
+		case "dataset":
+			return "data";
+		case "report":
+			return "report";
+		default:
+			return "journalArticle";
+	}
+}
+
+/** Split one display name into firstName/lastName when the token pattern is
+ * safe (Latin scripts, ≥2 tokens); CJK and single-token names stay whole. */
+function zoteroCreator(name) {
+	const trimmed = name.trim();
+	if (trimmed === "") return null;
+	const tokens = trimmed.split(/\s+/);
+	if (tokens.length >= 2 && !CJK_PATTERN.test(trimmed)) {
+		return { creatorType: "author", firstName: tokens.slice(0, -1).join(" "), lastName: tokens[tokens.length - 1] };
+	}
+	return { creatorType: "author", name: trimmed };
+}
+
+/** Full Zotero metadata built from an OpenAlex record — used only when the
+ * work carries neither DOI nor arXiv id (identifier path otherwise wins,
+ * letting the MCP server fetch authoritative metadata). */
+function buildZoteroMetadata(work, title) {
+	const creators = (Array.isArray(work.authorships) ? work.authorships : [])
+		.map((entry) => zoteroCreator(typeof entry?.author?.display_name === "string" ? entry.author.display_name : ""))
+		.filter((creator) => creator !== null)
+		.slice(0, 30);
+	const metadata = { itemType: zoteroItemType(work), title };
+	if (creators.length > 0) metadata.creators = creators;
+	const date = strOrNull(work.publication_date);
+	if (date !== null) {
+		metadata.date = date;
+	} else if (typeof work.publication_year === "number") {
+		metadata.date = String(work.publication_year);
+	}
+	const { name: sourceName } = primarySource(work);
+	if (sourceName !== "") {
+		// Zotero's preprint type has no venue field, so the repository name would
+		// only be dropped by the server's cleanItem.
+		if (metadata.itemType === "conferencePaper") metadata.proceedingsTitle = sourceName;
+		else if (metadata.itemType !== "preprint") metadata.publicationTitle = sourceName;
+	}
+	const doi = bareDoi(work.doi);
+	if (doi !== "") metadata.DOI = doi;
+	const url = typeof work.doi === "string" && work.doi !== "" ? work.doi : typeof work.id === "string" ? work.id : "";
+	if (url !== "") metadata.url = url;
+	const volume = strOrNull(work.biblio?.volume);
+	if (volume !== null) metadata.volume = volume;
+	const pages = [strOrNull(work.biblio?.first_page), strOrNull(work.biblio?.last_page)].filter((page) => page !== null);
+	if (pages.length > 0) metadata.pages = pages.join("-");
+	const abstract = reconstructAbstract(work.abstract_inverted_index);
+	if (abstract !== "") metadata.abstractNote = abstract;
+	return metadata;
+}
+
+/** add_item arguments for one resolved work + downloaded PDF. */
+function buildZoteroArgs({ work, title, doi, pdfPath, keywords, collection }) {
+	const arxiv = arxivBareId(work.ids?.arxiv);
+	const args = { pdfPath, attachPdf: false };
+	const metadata = buildZoteroMetadata(work, title);
+	// A work whose only DOI is arXiv's but which OpenAlex knows is published:
+	// sending that DOI would create a preprint, and overwriting the resolver
+	// result would keep its repository field. Build from OpenAlex metadata
+	// instead — no resolver request, and no DOI field at all (the arXiv DOI is
+	// not the identity of the published version).
+	const arxivDoiOnly = /^10\.48550\/arxiv\./iu.test(doi) && zoteroItemType(work) !== "preprint";
+	if (arxivDoiOnly) {
+		delete metadata.DOI;
+		const landing = str(work.primary_location?.landing_page_url);
+		if (landing !== "") metadata.url = landing;
+		args.metadata = metadata;
+	} else if (doi !== "") {
+		args.identifier = doi;
+	} else if (arxiv !== "") {
+		args.identifier = `arXiv:${arxiv}`;
+	} else {
+		args.metadata = metadata;
+	}
+	const tags = keywords.slice(0, 8);
+	if (tags.length > 0) args.tags = tags;
+	if (typeof collection === "string" && collection !== "") args.collections = [collection];
+	return args;
+}
+
+/** Dig the item key (and anything else structured) out of a tool-call
+ * result; tolerant of every plausible shape because the batch result is
+ * host-owned while the MCP server's payload is opaque. */
+function parseAddItemResult(callResult) {
+	// ToolBatchResult.results[0] is a ToolCallResult { callId, result }; the MCP
+	// outcome (isError / content / error) lives on the NESTED ToolExecutionResult.
+	// Reading .content / .isError off the wrapper (as an earlier version did) saw
+	// undefined everywhere and reported a false ok:true for every call. Unwrap,
+	// staying tolerant of a flat shape too.
+	const result = callResult?.result ?? callResult;
+	if (result == null) return { ok: false, error: "the zotero add_item call returned no result" };
+	const blocks = Array.isArray(result.content) ? result.content : [];
+	const text = blocks
+		.filter((block) => typeof block?.text === "string")
+		.map((block) => block.text)
+		.join("\n");
+	if (result.isError === true) {
+		const raw = result.error;
+		const detail = text !== "" ? text
+			: typeof raw === "string" ? raw
+			: raw?.message !== undefined ? String(raw.message)
+			: undefined;
+		return { ok: false, error: detail === undefined || detail === "" ? "add_item reported an error" : detail };
+	}
+	// Success path: pull the item key out of a JSON payload or the plain-text
+	// "Added … as KEY" / "already exists … KEY" forms the MCP server emits.
+	let parsed = null;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		parsed = null;
+	}
+	if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+		const key = parsed.key ?? parsed.itemKey ?? parsed.item?.key;
+		if (typeof key === "string" && key !== "") return { ok: true, item_key: key };
+	}
+	const anchored = text.match(/ as ([A-Z0-9]{8})\b/);
+	if (anchored) return { ok: true, item_key: anchored[1] };
+	const bare = text.match(/\b([A-Z0-9]{8})\b/);
+	if (bare) return { ok: true, item_key: bare[1] };
+	return { ok: true, item_key: "" };
+}
+
+/**
+ * File one downloaded paper into Zotero through the bundled MCP server.
+ * Never throws: returns { ok: true, item_key } or { ok: false, error }, and
+ * the caller attaches the outcome to the download record so a save miss can
+ * never fail a successful download.
+ */
+async function saveDownloadToZotero(ctx, exec, { work, title, doi, localPath, baseDir, keywords, collection }) {
+	const tool = ctx.tools.executable?.(ZOTERO_ADD_ITEM_TOOL, exec.agent);
+	if (tool === undefined) {
+		return {
+			ok: false,
+			error: `${ZOTERO_ADD_ITEM_TOOL} is not registered — the mcp-zotero-ext entry (this package's vendor/zotero-mcp) is not mounted in this profile`
+		};
+	}
+	// server.mjs confines pdfPath to its ZCODE_WORKSPACE_ROOT, which dsh-bridge
+	// pins to vendor/zotero-mcp/.zotero-import (it cannot know the session
+	// workspace). Stage the downloaded PDF there and pass the staged name; clean
+	// the staged copy up afterwards - Zotero has embedded the bytes by then.
+	let stagedPath = null;
+	try {
+		await mkdir(ZOTERO_IMPORT_ROOT, { recursive: true });
+		stagedPath = path.join(ZOTERO_IMPORT_ROOT, `${Date.now()}-${path.basename(localPath)}`);
+		await copyFile(localPath, stagedPath);
+	} catch (error) {
+		if (stagedPath !== null) await unlink(stagedPath).catch(() => {});
+		return { ok: false, error: `staging the PDF for Zotero failed: ${error instanceof Error ? error.message : String(error)}` };
+	}
+	const args = buildZoteroArgs({
+		work,
+		title,
+		doi,
+		pdfPath: path.basename(stagedPath),
+		keywords,
+		collection
+	});
+	try {
+		const batch = await ctx.tools.execute({
+			calls: [{ type: "tool-call", id: `oa4dsh-zotero-${Date.now()}`, name: ZOTERO_ADD_ITEM_TOOL, arguments: JSON.stringify(args) }],
+			signal: exec.signal ?? new AbortController().signal,
+			...(exec.agent === undefined ? {} : { agent: exec.agent })
+		});
+		return parseAddItemResult(batch.results?.[0]);
+	} catch (error) {
+		return { ok: false, error: error instanceof Error ? error.message : String(error) };
+	} finally {
+		if (stagedPath !== null) await unlink(stagedPath).catch(() => {});
+	}
+}
+
+/** Attach the save outcome to a download record and adjust the hint: a
+ * successful save replaces the "go import it" reminder, a failed one keeps
+ * the local copy and points at the MCP tools for a retry. */
+function withZoteroOutcome(record) {
+	if (record.zotero == null) return record;
+	if (record.zotero.ok === true) {
+		record.next_step_hint =
+			"Saved to Zotero" +
+			(typeof record.zotero.item_key === "string" && record.zotero.item_key !== "" ? ` (item ${record.zotero.item_key})` : "") +
+			" — the local copy stays as cache; refine classification (tags/collection) with the mcp__openalex4zotero_stdio__* tools if needed.";
+	} else {
+		record.next_step_hint = `Zotero save failed (${record.zotero.error}); the local copy is intact — retry the import with the mcp__openalex4zotero_stdio__* tools.`;
+	}
+	return record;
 }
 
 /** Thrown inside the chain when a background job's abort signal fires; the
@@ -1522,15 +1768,21 @@ async function executePaperDownload(ctx, args, exec) {
 	const baseDir = await resolveBaseDir(ctx, exec);
 	const papersDir = path.join(baseDir, "papers");
 	const target = path.join(papersDir, pdfFileName(work));
+	const saveZotero = args.save_to_zotero === true;
+	const zoteroOpts = { work, title, doi, baseDir, keywords: extractKeywords(work), collection: str(args.zotero_collection) };
 	if (await fileExists(target)) {
-		return withCategorization({ status: "exists", path: target, zotero_path: toZoteroVisiblePath(target), title, doi }, work);
+		const record = withCategorization({ status: "exists", path: target, zotero_path: toZoteroVisiblePath(target), title, doi }, work);
+		if (saveZotero) record.zotero = await saveDownloadToZotero(ctx, exec, { ...zoteroOpts, localPath: target });
+		return withZoteroOutcome(record);
 	}
 	// Front-stage decisions stay on the tool call in every mode; only the
 	// chain itself moves into a background job when asked for.
 	const background = args.background === true;
 	const waitMs = background || typeof args.wait_ms !== "number" ? 0 : args.wait_ms;
 	if (!background && typeof args.wait_ms !== "number") {
-		return withCategorization(await runDownloadChain({ work, apiKey, title, doi, papersDir, target, exec, startedAt }), work);
+		const record = withCategorization(await runDownloadChain({ work, apiKey, title, doi, papersDir, target, exec, startedAt }), work);
+		if (saveZotero) record.zotero = await saveDownloadToZotero(ctx, exec, { ...zoteroOpts, localPath: target });
+		return withZoteroOutcome(record);
 	}
 	const jobId = ctx.jobs.start({
 		kind: "paper-download",
@@ -1551,8 +1803,12 @@ async function executePaperDownload(ctx, args, exec) {
 				signal: controller.signal,
 				job
 			}).then(
-				(record) => {
+				async (record) => {
 					const final = withCategorization(record, work);
+					if (saveZotero) {
+						final.zotero = await saveDownloadToZotero(ctx, { ...exec, signal: controller.signal }, { ...zoteroOpts, localPath: target });
+					}
+					withZoteroOutcome(final);
 					return { status: "completed", detail: `saved to ${final.path}`, result: JSON.stringify(final) };
 				},
 				(error) => {
@@ -1644,7 +1900,7 @@ function renderZoteroPath(value) {
 		? `Zotero-visible path:\n${value.zotero_path}`
 		: `Path is already host-visible (no translation needed):\n${value.path}`);
 	lines.push(`exists on disk: ${value.exists ? "yes" : "NO — file not found at the given path"}`);
-	lines.push("Hand this to the zotero MCP import tool (write_item, action=import, filePath=<zotero_path>, linkMode=imported_file). This plugin never writes to Zotero itself.");
+	lines.push("Hand this to a bundled zotero MCP write action (mcp__openalex4zotero_stdio__attach_pdf with this filePath + linkMode=imported_file, or paper_download save_to_zotero which files the item end-to-end).");
 	return [{ type: "text", text: lines.join("\n") }];
 }
 
@@ -2186,13 +2442,1068 @@ async function executeEntityLookup(ctx, args) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Zotero panel data plane (right-sidebar iframe)                     */
+/*                                                                     */
+/* The vendored Zotero MCP server (vendor/zotero-mcp/server.mjs) is    */
+/* fronted by vendor/zotero-mcp/dsh-bridge.mjs, which owns the single  */
+/* server instance and exposes a token-authenticated local HTTP IPC.   */
+/* These routes let the browser iframe (ui://zotero/panel.html, served */
+/* below with a wasm-unsafe-eval CSP) issue raw MCP tools/call and     */
+/* resources/read against that SAME instance, and receive agent-side   */
+/* openPanel events over SSE so the rightbar tab can auto-open.        */
+/* Phase 2 (2026-12-11): write tools unlocked; allowlist is a safety net. */
+/* ------------------------------------------------------------------ */
+
+const ZOTERO_VENDOR_DIR = fileURLToPath(new URL("./vendor/zotero-mcp/", import.meta.url));
+const ZOTERO_BRIDGE_RUNTIME = path.join(ZOTERO_VENDOR_DIR, ".runtime-zotero-bridge.json");
+const ZOTERO_PANEL_HTML = path.join(ZOTERO_VENDOR_DIR, "ui", "panel.html");
+const ZOTERO_PANEL_API_ROOT = "/api/openalex4dsh/zotero";
+/* Staging dir for save_to_zotero: dsh-bridge pins server.mjs's
+ * ZCODE_WORKSPACE_ROOT to this same path, so the downloaded PDF is copied
+ * here and handed to add_item by a workspace-relative name. */
+const ZOTERO_IMPORT_ROOT = path.join(ZOTERO_VENDOR_DIR, ".zotero-import");
+
+/** The only URL shapes the Host hands to the OS protocol handler. */
+const ZOTERO_PROTOCOL_URL = /^zotero:\/\/[A-Za-z0-9._~/?=&%#+-]{1,500}$/;
+
+/**
+ * Hand a validated `zotero://` URL to the desktop Zotero client.
+ * The URL travels as one argv entry and no shell parses it, so it cannot
+ * inject a command; the pattern above already excludes spaces and quotes.
+ */
+function zoteroOpenInShell(url) {
+	const [command, args] = process.platform === "win32"
+		? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]]
+		: process.platform === "darwin"
+			? ["open", [url]]
+			: ["xdg-open", [url]];
+	const child = spawn(command, args, { stdio: "ignore", windowsHide: true, detached: true });
+	child.on("error", () => {});
+	child.unref();
+}
+
+/** Panel tool-call allowlist. Phase 2 (2026-12-11): write tools unlocked —
+ *  the panel may now drive the full read/write loop (add_item, attach_pdf,
+ *  update_item, add_note, create_collection, save_highlights,
+ *  clear_highlights, highlight, export_bib, authorize_writes,
+ *  panel_launch_zotero). The gate remains as a safety net for unknown tools. */
+const ZOTERO_PANEL_TOOL_ALLOWLIST = new Set([
+	"list_collections", "search_library", "get_item", "search_annotations",
+	"read_fulltext", "find_in_pdf", "cite", "open_item", "show_items",
+	"panel_refresh",
+	// --- phase 2: write tools ---
+	"add_item", "attach_pdf", "update_item", "add_note", "create_collection",
+	"save_highlights", "clear_highlights", "highlight", "export_bib",
+	"authorize_writes", "panel_launch_zotero",
+]);
+
+const ZOTERO_PANEL_RPC_METHODS = new Set([
+	"ping", "tools/list", "tools/call",
+	"resources/list", "resources/templates/list", "resources/read",
+]);
+
+/** Mirrors the vendored server's "zcode/csp": { wasmUnsafeEval: true } so
+ *  pdf.js WASM runs inside the sandboxed iframe. connect-src 'none' is safe:
+ *  the panel talks to the host exclusively through postMessage. */
+const ZOTERO_PANEL_CSP = [
+	"default-src 'none'",
+	"script-src 'unsafe-inline' 'wasm-unsafe-eval' blob: data:",
+	"worker-src blob: data:",
+	"style-src 'unsafe-inline' blob: data:",
+	"img-src blob: data:",
+	"font-src blob: data:",
+	"connect-src 'none'",
+].join("; ");
+
+function zoteroPanelSendJson(res, status, obj) {
+	const body = JSON.stringify(obj);
+	res.writeHead(status, {
+		"content-type": "application/json; charset=utf-8",
+		"content-length": Buffer.byteLength(body),
+		"cache-control": "no-store",
+	});
+	res.end(body);
+}
+
+function zoteroPanelReadBody(req, limitBytes) {
+	return new Promise((resolve, reject) => {
+		const chunks = [];
+		let size = 0;
+		req.on("data", (chunk) => {
+			size += chunk.length;
+			if (size > limitBytes) { reject(new Error("body-too-large")); req.destroy(); return; }
+			chunks.push(chunk);
+		});
+		req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+		req.on("error", reject);
+	});
+}
+
+/** Client for dsh-bridge.mjs: endpoint discovery via the runtime file,
+ *  request/response RPC, and one shared auto-reconnecting SSE stream that
+ *  fans agent-tool / resource-updated events out to browser subscribers. */
+function createZoteroBridgeClient() {
+	let endpoint = null;
+	let stopped = false;
+	const eventSubscribers = new Set();
+	let streamController = null;
+
+	async function ensureEndpoint() {
+		if (endpoint) return endpoint;
+		for (let attempt = 0; attempt < 30 && !stopped; attempt++) {
+			try {
+				const parsed = JSON.parse(readFileSync(ZOTERO_BRIDGE_RUNTIME, "utf8"));
+				if (Number.isInteger(parsed.port) && typeof parsed.token === "string") {
+					endpoint = { port: parsed.port, token: parsed.token };
+					return endpoint;
+				}
+			} catch { /* bridge not up (or mid-restart) yet */ }
+			await new Promise((resolve) => setTimeout(resolve, 1000));
+		}
+		return null;
+	}
+
+	async function rpc(method, params) {
+		const ep = await ensureEndpoint();
+		if (!ep) throw new Error("zotero-bridge-unavailable");
+		const res = await fetch(`http://127.0.0.1:${ep.port}/rpc`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${ep.token}`, "content-type": "application/json" },
+			body: JSON.stringify({ method, params: params ?? {} }),
+			signal: AbortSignal.timeout(300_000),
+		});
+		const parsed = await res.json().catch(() => null);
+		if (!res.ok || parsed?.ok !== true) {
+			endpoint = null; // bridge may have restarted; re-discover next call
+			throw new Error(parsed?.error ?? `bridge-http-${res.status}`);
+		}
+		return parsed.result;
+	}
+
+	function startStream() {
+		if (streamController || stopped) return;
+		const controller = new AbortController();
+		streamController = controller;
+		(async () => {
+			while (!stopped && !controller.signal.aborted) {
+				const ep = await ensureEndpoint();
+				if (!ep || stopped || controller.signal.aborted) break;
+				try {
+					const res = await fetch(`http://127.0.0.1:${ep.port}/events`, {
+						headers: { authorization: `Bearer ${ep.token}` },
+						signal: controller.signal,
+					});
+					if (!res.ok || res.body == null) throw new Error(`events-http-${res.status}`);
+					const decoder = new TextDecoder();
+					let buf = "";
+					for await (const chunk of res.body) {
+						buf += decoder.decode(chunk, { stream: true });
+						let nl;
+						while ((nl = buf.indexOf("\n")) >= 0) {
+							const line = buf.slice(0, nl);
+							buf = buf.slice(nl + 1);
+							if (!line.startsWith("data: ")) continue;
+							try {
+								const event = JSON.parse(line.slice(6));
+								for (const listener of [...eventSubscribers]) listener(event);
+							} catch { /* partial frame */ }
+						}
+					}
+				} catch { /* bridge restarted or went away; retry below */ }
+				if (!stopped && !controller.signal.aborted) {
+					endpoint = null;
+					await new Promise((resolve) => setTimeout(resolve, 2000));
+				}
+			}
+			streamController = null;
+		})();
+	}
+
+	return {
+		rpc,
+		subscribe(listener) {
+			eventSubscribers.add(listener);
+			startStream();
+			return () => {
+				eventSubscribers.delete(listener);
+				if (eventSubscribers.size === 0 && streamController) {
+					streamController.abort();
+					streamController = null;
+				}
+			};
+		},
+		stop() {
+			stopped = true;
+			if (streamController) { streamController.abort(); streamController = null; }
+		},
+	};
+}
+
+/* The panel data plane's bridge client, shared with tools that must reach the
+ * SAME server.mjs instance (zotero_retype_item). Null until the routes mount. */
+let zoteroBridgeRuntime = null;
+
+function registerZoteroPanelHttp(host, targetCtx) {
+	const bridge = createZoteroBridgeClient();
+	zoteroBridgeRuntime = bridge;
+	let panelCache = null;
+
+	const readPanelHtml = () => {
+		if (!panelCache) {
+			const body = readFileSync(ZOTERO_PANEL_HTML);
+			const { mtimeMs } = statSync(ZOTERO_PANEL_HTML);
+			panelCache = { body, etag: `W/"${body.length}-${Math.round(mtimeMs)}"` };
+		}
+		return panelCache;
+	};
+
+	// Panel document: served with the wasm-unsafe-eval CSP the vendored server
+	// declares, ETag + private cache so tab re-mounts load from memory.
+	targetCtx.effect(() => host.register({
+		kind: "exact",
+		path: `${ZOTERO_PANEL_API_ROOT}/panel.html`,
+		handler: async (req, res) => {
+			if (req.method !== "GET" && req.method !== "HEAD") {
+				return zoteroPanelSendJson(res, 405, { ok: false, error: "method-not-allowed" });
+			}
+			let cached;
+			try { cached = readPanelHtml(); }
+			catch { return zoteroPanelSendJson(res, 404, { ok: false, error: "panel-missing" }); }
+			if (req.headers["if-none-match"] === cached.etag) {
+				res.writeHead(304);
+				res.end();
+				return;
+			}
+			res.writeHead(200, {
+				"content-type": "text/html; charset=utf-8",
+				"content-length": cached.body.length,
+				"etag": cached.etag,
+				"cache-control": "private, max-age=3600",
+				"content-security-policy": ZOTERO_PANEL_CSP,
+				"x-content-type-options": "nosniff",
+			});
+			res.end(req.method === "HEAD" ? undefined : cached.body);
+		},
+	}));
+
+	// Raw MCP RPC for the panel. CSRF: the custom header + JSON content type
+	// force a CORS preflight that cross-origin pages cannot complete, and an
+	// explicit cross-site fetch metadata is rejected when present.
+	targetCtx.effect(() => host.register({
+		kind: "exact",
+		path: `${ZOTERO_PANEL_API_ROOT}/rpc`,
+		handler: async (req, res) => {
+			if (req.method !== "POST") {
+				return zoteroPanelSendJson(res, 405, { ok: false, error: "method-not-allowed" });
+			}
+			if (req.headers["x-dsh-zotero"] !== "1") {
+				return zoteroPanelSendJson(res, 403, { ok: false, error: "csrf-header-required" });
+			}
+			const fetchSite = req.headers["sec-fetch-site"];
+			if (fetchSite !== undefined && fetchSite !== "same-origin" && fetchSite !== "none") {
+				return zoteroPanelSendJson(res, 403, { ok: false, error: "cross-site-blocked" });
+			}
+			let body;
+			try { body = JSON.parse(await zoteroPanelReadBody(req, 16 * 1024 * 1024)); }
+			catch { return zoteroPanelSendJson(res, 400, { ok: false, error: "bad-json-body" }); }
+			const method = body?.method;
+			if (!ZOTERO_PANEL_RPC_METHODS.has(method)) {
+				return zoteroPanelSendJson(res, 400, { ok: false, error: `method-not-allowed: ${String(method)}` });
+			}
+			if (method === "tools/call" && !ZOTERO_PANEL_TOOL_ALLOWLIST.has(body?.params?.name)) {
+				return zoteroPanelSendJson(res, 403, { ok: false, error: "tool-not-allowed" });
+			}
+			try {
+				const result = await bridge.rpc(method, body.params ?? {});
+				zoteroPanelSendJson(res, 200, { ok: true, result });
+			} catch (error) {
+				zoteroPanelSendJson(res, 502, { ok: false, error: error.message });
+			}
+		},
+	}));
+
+	// Open a `zotero://` URL through the OS protocol handler. A sandboxed panel
+	// iframe cannot launch a custom scheme (window.open is blocked there), so the
+	// panel's "open in Zotero" action lands here and the Host performs the
+	// ShellExecute equivalent. CSRF guard mirrors the RPC route.
+	targetCtx.effect(() => host.register({
+		kind: "exact",
+		path: `${ZOTERO_PANEL_API_ROOT}/open`,
+		handler: async (req, res) => {
+			if (req.method !== "POST") {
+				return zoteroPanelSendJson(res, 405, { ok: false, error: "method-not-allowed" });
+			}
+			if (req.headers["x-dsh-zotero"] !== "1") {
+				return zoteroPanelSendJson(res, 403, { ok: false, error: "csrf-header-required" });
+			}
+			const fetchSite = req.headers["sec-fetch-site"];
+			if (fetchSite !== undefined && fetchSite !== "same-origin" && fetchSite !== "none") {
+				return zoteroPanelSendJson(res, 403, { ok: false, error: "cross-site-blocked" });
+			}
+			let body;
+			try { body = JSON.parse(await zoteroPanelReadBody(req, 8 * 1024)); }
+			catch { return zoteroPanelSendJson(res, 400, { ok: false, error: "bad-json-body" }); }
+			const url = typeof body?.url === "string" ? body.url : "";
+			if (!ZOTERO_PROTOCOL_URL.test(url)) {
+				return zoteroPanelSendJson(res, 400, { ok: false, error: "unsupported-url" });
+			}
+			try {
+				zoteroOpenInShell(url);
+				return zoteroPanelSendJson(res, 200, { ok: true });
+			} catch (error) {
+				return zoteroPanelSendJson(res, 502, { ok: false, error: error.message });
+			}
+		},
+	}));
+
+	// Agent-side event relay (openPanel taps, resource updates) for the client.
+	targetCtx.effect(() => host.register({
+		kind: "exact",
+		path: `${ZOTERO_PANEL_API_ROOT}/events`,
+		handler: async (req, res) => {
+			if (req.method !== "GET") {
+				return zoteroPanelSendJson(res, 405, { ok: false, error: "method-not-allowed" });
+			}
+			res.writeHead(200, {
+				"content-type": "text/event-stream",
+				"cache-control": "no-store",
+				"connection": "keep-alive",
+			});
+			res.write(": keepalive\n\n");
+			const keepalive = setInterval(() => {
+				try { res.write(": keepalive\n\n"); } catch { /* closing */ }
+			}, 25_000);
+			const unsubscribe = bridge.subscribe((event) => {
+				try { res.write(`data: ${JSON.stringify(event)}\n\n`); } catch { /* closing */ }
+			});
+			req.on("close", () => {
+				clearInterval(keepalive);
+				unsubscribe();
+			});
+		},
+	}));
+
+	// Stop the bridge event stream when this plugin is disposed.
+	targetCtx.effect(() => () => bridge.stop());
+}
+
+/* ------------------------------------------------------------------ */
+/* OpenReview (api2) — the venue OpenAlex lags behind                   */
+/* ------------------------------------------------------------------ */
+
+/* Machine-learning venues (ICLR / NeurIPS / ICML / TMLR) publish on
+ * OpenReview, frequently months before any DOI or OpenAlex record exists.
+ * Only the search endpoint is reachable without human interaction: note
+ * detail (/notes?id=) and PDFs (/attachment) answer 403
+ * ChallengeRequiredError. We therefore return metadata plus links and never
+ * attempt to defeat that gate. */
+const OPENREVIEW_API = "https://api2.openreview.net";
+const OPENREVIEW_USER_AGENT = "openalex4dsh/0.2.5 (DeepSeek Harness plugin)";
+const OPENREVIEW_OPEN_MODES = new Set(["terms", "prefix"]);
+
+const OPENREVIEW_PARAMETERS = {
+	type: "object",
+	additionalProperties: false,
+	properties: {
+		term: {
+			type: "string",
+			description: "Search terms. mode 'terms' matches words anywhere in the submission; mode 'prefix' matches a title/abstract prefix and is much more precise when you already know the title."
+		},
+		venue: {
+			type: "string",
+			description: "OpenReview venue group id to restrict to, e.g. 'ICLR.cc/2025/Conference', 'NeurIPS.cc/2024/Conference', 'ICML.cc/2024/Conference'. Omit to search every venue."
+		},
+		mode: {
+			type: "string",
+			enum: ["terms", "prefix"],
+			description: "Search mode: 'terms' (default, broad) or 'prefix' (precise title prefix)."
+		},
+		limit: {
+			type: "integer",
+			minimum: 1,
+			maximum: 50,
+			description: "Results after local re-ranking, 1-50 (default 10)."
+		},
+		offset: {
+			type: "integer",
+			minimum: 0,
+			maximum: 950,
+			description: "Raw API offset for paging (default 0). Applied before re-ranking."
+		}
+	},
+	required: ["term"]
+};
+
+const OPENREVIEW_OUTPUT = {
+	type: "object",
+	properties: {
+		term: { type: "string" },
+		venue: { oneOf: [{ type: "string" }, { type: "null" }] },
+		mode: { type: "string" },
+		total: { oneOf: [{ type: "integer" }, { type: "null" }] },
+		reranked: { type: "boolean" },
+		notes: {
+			type: "array",
+			items: {
+				type: "object",
+				properties: {
+					id: { type: "string" },
+					title: { type: "string" },
+					authors: { type: "array", items: { type: "string" } },
+					venue: { oneOf: [{ type: "string" }, { type: "null" }] },
+					venue_id: { oneOf: [{ type: "string" }, { type: "null" }] },
+					year: { oneOf: [{ type: "integer" }, { type: "null" }] },
+					abstract: { oneOf: [{ type: "string" }, { type: "null" }] },
+					forum_url: { type: "string" },
+					pdf_url: { oneOf: [{ type: "string" }, { type: "null" }] }
+				},
+				required: ["id", "title", "authors", "forum_url"]
+			}
+		},
+		access: { type: "string" }
+	},
+	required: ["term", "notes", "access"]
+};
+
+/** Read one OpenReview content field, which is wrapped as { value }. */
+function openReviewValue(note, key) {
+	const entry = note?.content?.[key];
+	if (entry === null || typeof entry !== "object") return undefined;
+	return entry.value;
+}
+
+/** Epoch milliseconds from an OpenReview date field. */
+function openReviewYear(note) {
+	const stamp = Number(note?.pdate ?? note?.cdate ?? 0);
+	if (!Number.isFinite(stamp) || stamp <= 0) return null;
+	const year = new Date(stamp).getUTCFullYear();
+	return Number.isInteger(year) ? year : null;
+}
+
+/** Token overlap plus a whole-phrase bonus, because the API's ordering is nearly random. */
+function openReviewScore(note, tokens, phrase) {
+	if (tokens.length === 0) return 0;
+	const title = String(note.title ?? "").toLowerCase();
+	const abstract = String(note.abstract ?? "").toLowerCase();
+	let score = 0;
+	if (phrase !== "" && title.includes(phrase)) score += 10;
+	else if (phrase !== "" && abstract.includes(phrase)) score += 4;
+	for (const token of tokens) {
+		if (title.includes(token)) score += 3;
+		else if (abstract.includes(token)) score += 1;
+	}
+	return score;
+}
+
+async function requestOpenReviewJson(url) {
+	const response = await fetch(url, {
+		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+		headers: { accept: "application/json", "user-agent": OPENREVIEW_USER_AGENT }
+	});
+	const body = await response.text();
+	let payload = null;
+	try { payload = JSON.parse(body); } catch { /* HTML error page or empty body */ }
+	if (response.ok && payload !== null) return payload;
+	if (response.status === 403 && payload?.name === "ChallengeRequiredError") {
+		throw new Error(
+			"OpenReview gates this endpoint behind a human challenge (note detail and PDF downloads are not available to automated clients); use the search results' forum_url in a browser, or fetch the PDF from arXiv"
+		);
+	}
+	throw new Error(`OpenReview request failed (HTTP ${String(response.status)}): ${body.slice(0, 300)}`);
+}
+
+async function executeOpenReviewSearch(args) {
+	const term = str(args.term);
+	if (term === "") throw new Error("term is required");
+	const mode = args.mode === undefined ? "terms" : String(args.mode);
+	if (!OPENREVIEW_OPEN_MODES.has(mode)) throw new Error(`mode must be "terms" or "prefix" (got "${String(args.mode)}")`);
+	let limit = args.limit === undefined ? 10 : Number(args.limit);
+	if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+		throw new Error(`limit must be an integer between 1 and 50 (got ${String(args.limit)})`);
+	}
+	let offset = args.offset === undefined ? 0 : Number(args.offset);
+	if (!Number.isInteger(offset) || offset < 0 || offset > 950) {
+		throw new Error(`offset must be an integer between 0 and 950 (got ${String(args.offset)})`);
+	}
+	const venue = str(args.venue);
+	const url = new URL(`${OPENREVIEW_API}/notes/search`);
+	url.searchParams.set("term", term);
+	url.searchParams.set("type", mode);
+	url.searchParams.set("limit", String(Math.min(50, Math.max(limit * 3, limit))));
+	url.searchParams.set("offset", String(offset));
+	url.searchParams.set("source", "forum");
+	if (venue !== "") url.searchParams.set("group", venue);
+	const payload = await requestOpenReviewJson(url.toString());
+	const raw = Array.isArray(payload?.notes) ? payload.notes : [];
+	const tokens = term.toLowerCase().split(/\s+/u).filter((token) => token.length > 1);
+	const phrase = term.toLowerCase().replace(/\s+/gu, " ").trim();
+	const notes = [];
+	for (const note of raw) {
+		const title = str(openReviewValue(note, "title"));
+		// Venue-filtered searches also return replies (reviews, decisions); only
+		// submissions carry a title.
+		if (title === "") continue;
+		const authors = openReviewValue(note, "authors");
+		const pdfPath = str(openReviewValue(note, "pdf"));
+		const forumId = str(note.forum) === "" ? str(note.id) : str(note.forum);
+		const abstract = str(openReviewValue(note, "abstract"));
+		notes.push({
+			id: str(note.id),
+			title,
+			authors: Array.isArray(authors) ? authors.map((author) => String(author)) : [],
+			venue: strOrNull(openReviewValue(note, "venue")),
+			venue_id: strOrNull(openReviewValue(note, "venueid")),
+			year: openReviewYear(note),
+			abstract: abstract === "" ? null : (abstract.length > 500 ? `${abstract.slice(0, 500)}…` : abstract),
+			forum_url: `https://openreview.net/forum?id=${forumId}`,
+			pdf_url: pdfPath === "" ? null : `https://openreview.net${pdfPath.startsWith("/") ? "" : "/"}${pdfPath}`
+		});
+	}
+	// Precision pass: with a multi-word query keep only the notes that contain
+	// every token, but only when that still leaves a usable page. Without this a
+	// "gaussian splatting" search keeps papers that merely say "Gaussian".
+	if (tokens.length > 1) {
+		const complete = notes.filter((note) => {
+			const haystack = `${note.title} ${note.abstract ?? ""}`.toLowerCase();
+			return tokens.every((token) => haystack.includes(token));
+		});
+		if (complete.length >= 3) notes.splice(0, notes.length, ...complete);
+	}
+	if (tokens.length > 0 && notes.length > 1) {
+		notes.sort((left, right) => openReviewScore(right, tokens, phrase) - openReviewScore(left, tokens, phrase));
+	}
+	return {
+		term,
+		venue: venue === "" ? null : venue,
+		mode,
+		total: typeof payload?.count === "number" ? payload.count : null,
+		reranked: tokens.length > 0 && notes.length > 1,
+		notes: notes.slice(0, limit),
+		access: "metadata only: OpenReview answers 403 ChallengeRequiredError on /notes?id= and /attachment, so the PDF needs a browser or arXiv. Search results are re-ranked locally because the API's own ordering is unreliable."
+	};
+}
+
+function renderOpenReviewSearch(value) {
+	const lines = [];
+	const scope = value.venue === null ? "all venues" : value.venue;
+	lines.push(`OpenReview "${value.term}" (${value.mode}, ${scope}) — ${String(value.notes.length)} shown${value.total === null ? "" : ` of ~${String(value.total)} API hits`}${value.reranked ? ", locally re-ranked and filtered" : ""}:`);
+	if (value.notes.length === 0) lines.push("(no submissions matched; try mode 'prefix' or drop the venue filter)");
+	value.notes.forEach((note, index) => {
+		const meta = [note.venue, note.year === null ? null : String(note.year), note.authors.slice(0, 3).join(", ") + (note.authors.length > 3 ? " et al." : "")]
+			.filter((part) => part !== null && part !== "")
+			.join(" · ");
+		lines.push(`${String(index + 1)}. ${note.title} [${note.id}]${meta === "" ? "" : ` — ${meta}`}`);
+		lines.push(`   ${note.forum_url}`);
+	});
+	lines.push("");
+	lines.push("PDF: not downloadable from here (OpenReview challenge-gates it) — open the forum link, or use paper_download to get it from arXiv.");
+	return [{ type: "text", text: lines.join("\n") }];
+}
+
+/* ------------------------------------------------------------------ */
+/* OpenReview authentication                                           */
+/* ------------------------------------------------------------------ */
+
+/* Anonymous requests are challenge-gated (403 ChallengeRequiredError), but an
+ * authenticated request is not: a bearer token reaches the 401/200 path
+ * instead. Credentials are resolved once per call, in this order:
+ *   1. OPENREVIEW_TOKEN
+ *   2. ~/.dsh/openreview.json  {"token": "..."}  or  {"user": "...", "password": "..."}
+ *   3. OPENREVIEW_USER + OPENREVIEW_PASSWORD  (logs in and caches the token)
+ * Only the token file and the env vars are ever read; nothing is written. */
+const OPENREVIEW_CREDENTIAL_FILE = path.join(os.homedir(), ".dsh", "openreview.json");
+let openReviewSession = { token: "", expiresAt: 0 };
+
+/** Read the optional credential file; malformed content counts as absent. */
+async function readOpenReviewCredentialFile() {
+	try {
+		const raw = await readFile(OPENREVIEW_CREDENTIAL_FILE, "utf8");
+		const parsed = JSON.parse(raw);
+		return parsed !== null && typeof parsed === "object" ? parsed : {};
+	} catch {
+		return {};
+	}
+}
+
+/** Log in with a username and password, returning a bearer token. */
+async function openReviewLogin(user, password) {
+	const response = await fetch(`${OPENREVIEW_API}/login`, {
+		method: "POST",
+		headers: { "content-type": "application/json", accept: "application/json", "user-agent": OPENREVIEW_USER_AGENT },
+		body: JSON.stringify({ id: user, password }),
+		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+	});
+	const body = await response.text();
+	let payload = null;
+	try { payload = JSON.parse(body); } catch { /* not json */ }
+	if (!response.ok) {
+		throw new Error(`OpenReview login failed (HTTP ${String(response.status)}): ${payload?.message ?? body.slice(0, 200)}`);
+	}
+	const token = str(payload?.token) || str(payload?.user?.token);
+	if (token === "") throw new Error("OpenReview login succeeded but returned no token");
+	const expiresAt = Number(payload?.expiresAt ?? 0);
+	openReviewSession = {
+		token,
+		expiresAt: Number.isFinite(expiresAt) && expiresAt > Date.now() ? expiresAt : Date.now() + 15 * 60_000
+	};
+	return token;
+}
+
+/**
+ * Resolve a bearer token, or "" when the user configured no credentials.
+ * @param {{ refresh?: boolean }} options - refresh forces a new login.
+ * @returns {Promise<string>} the token, or "".
+ */
+async function openReviewToken({ refresh = false } = {}) {
+	const envToken = str(process.env.OPENREVIEW_TOKEN);
+	if (envToken !== "") return envToken;
+	const file = await readOpenReviewCredentialFile();
+	const fileToken = str(file.token);
+	if (fileToken !== "") return fileToken;
+	const user = str(file.user) || str(process.env.OPENREVIEW_USER);
+	const password = (typeof file.password === "string" ? file.password : "") || (typeof process.env.OPENREVIEW_PASSWORD === "string" ? process.env.OPENREVIEW_PASSWORD : "");
+	if (user === "" || password === "") return "";
+	if (!refresh && openReviewSession.token !== "" && Date.now() < openReviewSession.expiresAt) return openReviewSession.token;
+	return await openReviewLogin(user, password);
+}
+
+/** Human-readable instructions for enabling authenticated access. */
+const OPENREVIEW_CREDENTIAL_HINT =
+	`OpenReview needs an account for note detail and PDFs (anonymous requests hit ChallengeRequiredError). Set OPENREVIEW_TOKEN, or write ${OPENREVIEW_CREDENTIAL_FILE} as {"user":"you@example.com","password":"..."} (or {"token":"..."}).`;
+
+/**
+ * Fetch an OpenReview endpoint with bearer auth when credentials exist.
+ * A stale cached token is refreshed once before the failure is reported.
+ */
+async function openReviewFetch(urlPath, { accept = "application/json", auth = true } = {}) {
+	const url = urlPath.startsWith("http") ? urlPath : `${OPENREVIEW_API}${urlPath}`;
+	const send = async (token) => await fetch(url, {
+		headers: { accept, "user-agent": OPENREVIEW_USER_AGENT, ...(token === "" ? {} : { authorization: `Bearer ${token}` }) },
+		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+	});
+	let token = auth ? await openReviewToken() : "";
+	let response = await send(token);
+	if (response.status === 401 && auth) {
+		const refreshed = await openReviewToken({ refresh: true });
+		if (refreshed !== "" && refreshed !== token) {
+			token = refreshed;
+			response = await send(token);
+		}
+	}
+	return response;
+}
+
+/** Fetch JSON, translating the challenge and auth failures into clear errors. */
+async function openReviewJson(urlPath, options) {
+	const response = await openReviewFetch(urlPath, options);
+	const body = await response.text();
+	let payload = null;
+	try { payload = JSON.parse(body); } catch { /* HTML error page or empty body */ }
+	if (response.ok && payload !== null) return payload;
+	if (response.status === 403 && payload?.name === "ChallengeRequiredError") throw new Error(OPENREVIEW_CREDENTIAL_HINT);
+	if (response.status === 401) throw new Error(`${String(payload?.message ?? "OpenReview rejected the token")}. ${OPENREVIEW_CREDENTIAL_HINT}`);
+	throw new Error(`OpenReview request failed (HTTP ${String(response.status)}): ${body.slice(0, 300)}`);
+}
+
+/** The forum/submission id inside a note id or an openreview.net URL. */
+function openReviewId(ref) {
+	const text = str(ref);
+	if (text === "") return "";
+	try {
+		const parsed = new URL(text);
+		const fromQuery = str(parsed.searchParams.get("id"));
+		if (fromQuery !== "") return fromQuery;
+	} catch { /* bare id */ }
+	const match = /(?:^|\/)([A-Za-z0-9_-]{6,})$/u.exec(text);
+	return match === null ? text : match[1];
+}
+
+/** Decision text from a forum's Decision reply, when one is public. */
+function openReviewDecision(replies) {
+	for (const reply of replies) {
+		const invitation = String((reply.invitations ?? [])[0] ?? "");
+		if (!invitation.endsWith("/-/Decision")) continue;
+		const value = openReviewValue(reply, "decision");
+		if (typeof value === "string" && value !== "") return value;
+	}
+	return null;
+}
+
+/** Rating strings from review replies (venue scales differ). */
+function openReviewRatings(replies) {
+	const ratings = [];
+	for (const reply of replies) {
+		const value = openReviewValue(reply, "rating");
+		const text = typeof value === "number" ? String(value) : str(value);
+		if (text !== "") ratings.push(text);
+	}
+	return ratings;
+}
+
+const OPENREVIEW_PAPER_PARAMETERS = {
+	type: "object",
+	additionalProperties: false,
+	properties: {
+		ref: {
+			type: "string",
+			description: "OpenReview note/forum id (e.g. 'NvpVtGG6hk') or any openreview.net forum|pdf URL."
+		},
+		download: {
+			type: "boolean",
+			description: "Download the camera-ready PDF into <workspace>/papers/ (requires OpenReview credentials)."
+		}
+	},
+	required: ["ref"]
+};
+
+const OPENREVIEW_PAPER_OUTPUT = {
+	type: "object",
+	properties: {
+		status: { type: "string" },
+		id: { type: "string" },
+		title: { type: "string" },
+		authors: { type: "array", items: { type: "string" } },
+		venue: { oneOf: [{ type: "string" }, { type: "null" }] },
+		venue_id: { oneOf: [{ type: "string" }, { type: "null" }] },
+		year: { oneOf: [{ type: "integer" }, { type: "null" }] },
+		abstract: { oneOf: [{ type: "string" }, { type: "null" }] },
+		decision: { oneOf: [{ type: "string" }, { type: "null" }] },
+		ratings: { type: "array", items: { type: "string" } },
+		reply_count: { type: "integer" },
+		forum_url: { type: "string" },
+		pdf_url: { oneOf: [{ type: "string" }, { type: "null" }] },
+		path: { oneOf: [{ type: "string" }, { type: "null" }] },
+		bytes: { oneOf: [{ type: "integer" }, { type: "null" }] }
+	},
+	required: ["status", "id"]
+};
+
+async function executeOpenReviewPaper(ctx, args, exec) {
+	const id = openReviewId(args.ref);
+	if (id === "") throw new Error("ref is required (an OpenReview note/forum id or URL)");
+	const notePayload = await openReviewJson(`/notes?id=${encodeURIComponent(id)}`);
+	const note = Array.isArray(notePayload?.notes) ? notePayload.notes[0] : undefined;
+	if (note === undefined) throw new Error(`no OpenReview note found for "${id}"`);
+	const title = str(openReviewValue(note, "title"));
+	const authors = openReviewValue(note, "authors");
+	const abstract = str(openReviewValue(note, "abstract"));
+	const pdfPath = str(openReviewValue(note, "pdf"));
+	const forumId = str(note.forum) === "" ? id : str(note.forum);
+	const record = {
+		status: "metadata",
+		id,
+		title,
+		authors: Array.isArray(authors) ? authors.map((author) => String(author)) : [],
+		venue: strOrNull(openReviewValue(note, "venue")),
+		venue_id: strOrNull(openReviewValue(note, "venueid")),
+		year: openReviewYear(note),
+		abstract: abstract === "" ? null : abstract,
+		decision: null,
+		ratings: [],
+		reply_count: 0,
+		forum_url: `https://openreview.net/forum?id=${forumId}`,
+		pdf_url: pdfPath === "" ? null : `https://openreview.net${pdfPath.startsWith("/") ? "" : "/"}${pdfPath}`,
+		path: null,
+		bytes: null
+	};
+	// Replies carry the decision and ratings; a venue may keep them private, so a
+	// failure here must never fail the metadata read.
+	try {
+		const replies = await openReviewJson(`/notes?forum=${encodeURIComponent(forumId)}&limit=1000`);
+		const list = Array.isArray(replies?.notes) ? replies.notes : [];
+		record.reply_count = list.length;
+		record.decision = openReviewDecision(list);
+		record.ratings = openReviewRatings(list);
+	} catch {
+		// Keep the metadata result; replies stay unknown.
+	}
+	if (args.download !== true) return record;
+	const response = await openReviewFetch(`/attachment?id=${encodeURIComponent(id)}&name=pdf`, { accept: "application/pdf" });
+	const buffer = Buffer.from(await response.arrayBuffer());
+	if (!response.ok || buffer.subarray(0, 4).toString("latin1") !== "%PDF") {
+		throw new Error(`${OPENREVIEW_CREDENTIAL_HINT} (HTTP ${String(response.status)})`);
+	}
+	const baseDir = await resolveBaseDir(ctx, exec);
+	const papersDir = path.join(baseDir, "papers");
+	const workLike = {
+		title,
+		publication_year: record.year,
+		authorships: record.authors.map((name) => ({ author: { display_name: name } }))
+	};
+	const target = path.join(papersDir, pdfFileName(workLike));
+	if (await fileExists(target)) {
+		return { ...record, status: "exists", path: target, bytes: buffer.length };
+	}
+	await mkdir(papersDir, { recursive: true });
+	await writeFile(target, buffer);
+	return { ...record, status: "downloaded", path: target, bytes: buffer.length };
+}
+
+function renderOpenReviewPaper(value) {
+	const lines = [];
+	lines.push(`${value.title === "" ? value.id : value.title} [${value.id}]`);
+	const meta = [value.venue, value.year === null ? null : String(value.year), value.decision === null ? null : `decision: ${value.decision}`]
+		.filter((part) => part !== null && part !== "")
+		.join(" · ");
+	if (meta !== "") lines.push(meta);
+	if (value.authors.length > 0) lines.push(`authors: ${value.authors.join(", ")}`);
+	if (value.ratings.length > 0) lines.push(`ratings: ${value.ratings.join(", ")} (${String(value.reply_count)} replies)`);
+	else if (value.reply_count > 0) lines.push(`${String(value.reply_count)} replies (no public ratings)`);
+	if (value.abstract !== null) lines.push("", value.abstract.slice(0, 1200) + (value.abstract.length > 1200 ? "…" : ""));
+	lines.push("", value.forum_url);
+	if (value.status === "downloaded" && value.path !== null) lines.push(`PDF saved: ${value.path} (${String(value.bytes)} bytes)`);
+	else if (value.status === "exists" && value.path !== null) lines.push(`PDF already on disk: ${value.path}`);
+	else if (value.status === "metadata") lines.push("PDF not downloaded (pass download:true; needs OpenReview credentials).");
+	return [{ type: "text", text: lines.join("\n") }];
+}
+
+/* ------------------------------------------------------------------ */
+/* Zotero item retyping — itemType is immutable after creation         */
+/* ------------------------------------------------------------------ */
+
+/* Zotero refuses to change an item's type, and the vendored server's
+ * update_item rejects `itemType` outright (it has no dedicated option). The
+ * only supported route is to create a new item of the target type, move the
+ * attachments over, and trash the source. Everything here runs through the
+ * same server.mjs instance the panel and the agent tools use. */
+const ZOTERO_STORAGE_ROOT = process.env.ZOTERO_STORAGE_ROOT || path.join(os.homedir(), "Zotero", "storage");
+const ZOTERO_WRITE_KEY_FILE = path.join(ZOTERO_VENDOR_DIR, ".zotero-data", "local-api-keys.json");
+const ZOTERO_API_BASE = (process.env.ZOTERO_URL || "http://127.0.0.1:23119").replace(/\/+$/u, "");
+
+/** Keys an item carries for Zotero itself; never copied into new metadata. */
+const ZOTERO_RETYPE_SKIP_FIELDS = new Set([
+	"key", "version", "itemType", "creators", "tags", "collections", "relations",
+	"parentItem", "deleted", "dateAdded", "dateModified", "abstractNote", "title"
+]);
+
+/** Call one MCP tool on the shared Zotero server instance. */
+async function zoteroToolCall(name, args) {
+	const bridge = zoteroBridgeRuntime;
+	if (bridge === null) throw new Error("the Zotero bridge is not running yet; open the Zotero tab once and retry");
+	const result = await bridge.rpc("tools/call", { name, arguments: args });
+	const blocks = Array.isArray(result?.content) ? result.content : [];
+	const text = blocks.filter((block) => typeof block?.text === "string").map((block) => block.text).join("\n");
+	if (result?.isError === true) throw new Error(`${name} failed: ${text === "" ? "unknown error" : text}`);
+	return { text, structured: result?.structuredContent ?? null };
+}
+
+/** Read one item in its raw Zotero shape through the panel's own resource. */
+async function zoteroReadItemResource(library, key) {
+	const bridge = zoteroBridgeRuntime;
+	if (bridge === null) throw new Error("the Zotero bridge is not running yet; open the Zotero tab once and retry");
+	const result = await bridge.rpc("resources/read", { uri: `ui://zotero/lib/${library}/item/${key}.json` });
+	const text = Array.isArray(result?.contents) ? String(result.contents[0]?.text ?? "") : "";
+	if (text === "") throw new Error(`could not read item ${key}`);
+	return JSON.parse(text);
+}
+
+/** The new item's key, from the structured payload or the human line. */
+function extractZoteroItemKey(result) {
+	const structured = result.structured;
+	for (const field of ["key", "itemKey", "item"]) {
+		const value = structured?.[field];
+		if (typeof value === "string" && /^[A-Z0-9]{8}$/u.test(value)) return value;
+	}
+	const match = /(?:\bas\s+|\bkey\s+)([A-Z0-9]{8})\b/u.exec(result.text) ?? /\b([A-Z0-9]{8})\b/u.exec(result.text);
+	return match === null ? "" : match[1];
+}
+
+/** Copy each PDF attachment of the source item onto the new item. */
+async function zoteroCarryPdfs(source, newKey, library) {
+	const carried = [];
+	const skipped = [];
+	for (const attachment of source.attachments ?? []) {
+		if (attachment?.isPdf !== true) continue;
+		const attachmentKey = str(attachment.key);
+		const filename = str(attachment.filename);
+		const sourcePath = path.join(ZOTERO_STORAGE_ROOT, attachmentKey, filename);
+		if (!(await fileExists(sourcePath))) {
+			skipped.push(`${attachmentKey}: file not found at ${sourcePath}`);
+			continue;
+		}
+		await mkdir(ZOTERO_IMPORT_ROOT, { recursive: true });
+		const staged = path.join(ZOTERO_IMPORT_ROOT, `${Date.now()}-${path.basename(sourcePath)}`);
+		await copyFile(sourcePath, staged);
+		try {
+			const title = str(attachment.title);
+			await zoteroToolCall("attach_pdf", {
+				key: newKey,
+				pdfPath: path.basename(staged),
+				...(title === "" ? {} : { title }),
+				library
+			});
+			carried.push(attachmentKey);
+		} finally {
+			await unlink(staged).catch(() => {});
+		}
+	}
+	return { carried, skipped };
+}
+
+/**
+ * The persisted Zotero write key and the server id it belongs to.
+ * The key file is keyed by server id (`{ "<serverId>": "<key>" }`), and Zotero
+ * rejects writes that omit `Zotero-Server-ID` with HTTP 428.
+ */
+async function zoteroWriteKey() {
+	try {
+		const stored = JSON.parse(await readFile(ZOTERO_WRITE_KEY_FILE, "utf8"));
+		for (const [serverId, value] of Object.entries(stored)) {
+			if (typeof value === "string" && /^[A-Za-z0-9]{16,64}$/u.test(value)) {
+				return { apiKey: value, serverId };
+			}
+		}
+	} catch {
+		// No key file yet.
+	}
+	return { apiKey: "", serverId: "" };
+}
+
+/** Move one item to the Zotero trash (the API's DELETE does exactly that). */
+async function zoteroTrashItem(library, key) {
+	const { apiKey, serverId } = await zoteroWriteKey();
+	if (apiKey === "") {
+		return { trashed: false, reason: `no saved Zotero write key at ${ZOTERO_WRITE_KEY_FILE}; approve one write in Zotero choosing "Always Allow", then trash ${key} manually or retry` };
+	}
+	const prefix = library === "user" ? "/api/users/0" : `/api/groups/${library.slice(1)}`;
+	const auth = { "Zotero-API-Key": apiKey, "Zotero-Server-ID": serverId };
+	// Zotero 428s a write that omits the version precondition, so read the
+	// library's current version first and pass it as If-Unmodified-Since-Version.
+	const probe = await fetch(`${ZOTERO_API_BASE}${prefix}/items?limit=1`, { headers: auth });
+	const version = probe.headers.get("last-modified-version");
+	if (probe.ok !== true || version === null) {
+		return { trashed: false, reason: `could not read the library version (HTTP ${String(probe.status)})` };
+	}
+	const response = await fetch(`${ZOTERO_API_BASE}${prefix}/items?itemKey=${encodeURIComponent(key)}`, {
+		method: "DELETE",
+		headers: { ...auth, "If-Unmodified-Since-Version": version }
+	});
+	if (response.status !== 204) {
+		const body = await response.text().catch(() => "");
+		return { trashed: false, reason: `Zotero refused the delete (HTTP ${String(response.status)}): ${body.slice(0, 200)}` };
+	}
+	return { trashed: true, reason: "" };
+}
+
+const ZOTERO_RETYPE_PARAMETERS = {
+	type: "object",
+	additionalProperties: false,
+	properties: {
+		key: { type: "string", description: "8-character key of the item to retype." },
+		item_type: { type: "string", description: "Target Zotero item type, e.g. conferencePaper, journalArticle, preprint, report, thesis." },
+		library: { type: "string", description: "Library: \"user\" (My Library, default) or \"g<groupId>\"." }
+	},
+	required: ["key", "item_type"]
+};
+
+const ZOTERO_RETYPE_OUTPUT = {
+	type: "object",
+	properties: {
+		source_key: { type: "string" },
+		new_key: { type: "string" },
+		source_type: { type: "string" },
+		new_type: { type: "string" },
+		attachments_carried: { type: "array", items: { type: "string" } },
+		attachments_skipped: { type: "array", items: { type: "string" } },
+		source_trashed: { type: "boolean" },
+		trash_issue: { oneOf: [{ type: "string" }, { type: "null" }] },
+		next_step: { type: "string" }
+	},
+	required: ["source_key", "new_key", "new_type", "source_trashed"]
+};
+
+async function executeZoteroRetype(args) {
+	const key = str(args.key).toUpperCase();
+	if (!/^[23456789ABCDEFGHIJKLMNPQRSTUVWXYZ]{8}$/u.test(key)) {
+		throw new Error(`key must be an 8-character Zotero item key (got "${String(args.key)}")`);
+	}
+	const itemType = str(args.item_type);
+	if (itemType === "") throw new Error("item_type is required (e.g. conferencePaper)");
+	const library = str(args.library) === "" ? "user" : str(args.library);
+	const source = await zoteroReadItemResource(library, key);
+	if (source.itemType === itemType) throw new Error(`item ${key} is already a ${itemType}`);
+	const metadata = {
+		itemType,
+		title: str(source.fields?.title ?? source.title),
+		creators: Array.isArray(source.creators) ? source.creators : []
+	};
+	if (str(source.abstract) !== "") metadata.abstractNote = source.abstract;
+	for (const [field, value] of Object.entries(source.fields ?? {})) {
+		if (ZOTERO_RETYPE_SKIP_FIELDS.has(field)) continue;
+		if (typeof value === "string" && value !== "") metadata[field] = value;
+	}
+	// Some fields only exist on certain types; a conference paper rejects the
+	// preprint's repository field outright.
+	if (itemType !== "preprint" && itemType !== "software") delete metadata.repository;
+	const created = await zoteroToolCall("add_item", {
+		metadata,
+		tags: Array.isArray(source.tags) ? source.tags : [],
+		collections: Array.isArray(source.collections) ? source.collections : [],
+		library
+	});
+	const newKey = extractZoteroItemKey(created);
+	if (newKey === "") throw new Error(`Zotero created the item but returned no key: ${created.text.slice(0, 200)}`);
+	const { carried, skipped } = await zoteroCarryPdfs(source, newKey, library);
+	const trash = await zoteroTrashItem(library, key);
+	return {
+		source_key: key,
+		new_key: newKey,
+		source_type: String(source.itemType),
+		new_type: itemType,
+		attachments_carried: carried,
+		attachments_skipped: skipped,
+		source_trashed: trash.trashed,
+		trash_issue: trash.trashed ? null : trash.reason,
+		next_step: trash.trashed
+			? `Done: ${newKey} is a ${itemType}; the old ${key} sits in the Zotero trash.`
+			: `Recreated as ${newKey} (${itemType}). Move the old ${key} to the trash yourself: ${trash.reason}`
+	};
+}
+
+function renderZoteroRetype(value) {
+	const lines = [];
+	lines.push(`Retyped ${value.source_key} (${value.source_type}) → ${value.new_key} (${value.new_type})`);
+	lines.push(`PDF attachments carried: ${value.attachments_carried.length === 0 ? "(none)" : value.attachments_carried.join(", ")}`);
+	if (value.attachments_skipped.length > 0) lines.push(`Skipped: ${value.attachments_skipped.join("; ")}`);
+	lines.push(`Source trashed: ${value.source_trashed ? "yes" : "NO"}`);
+	if (value.trash_issue !== null) lines.push(value.trash_issue);
+	lines.push(value.next_step);
+	return [{ type: "text", text: lines.join("\n") }];
+}
+
+/* ------------------------------------------------------------------ */
 /* Registration                                                        */
 /* ------------------------------------------------------------------ */
 
+/* Academic-search policy contributed to the system prompt. DSH's own plugins
+ * register prompt sections this way (e.g. the deliverable file references);
+ * order 1990 sits immediately before the built-in TOOL_WEB_SEARCH section
+ * (2000), so the model reads the policy before that tool's own manual. Without
+ * it the plugin only adds catalog entries and the model keeps reaching for
+ * web_search / research on literature questions. */
+const ACADEMIC_SEARCH_POLICY = [
+	"Academic papers have dedicated tools; web search is the fallback, not the default.",
+	"- Literature discovery (topic, author, venue, year, citation graph): call paper_search first. Do not use web_search, advanced_search or research to find papers: they return snippets without DOI, venue, or citation counts.",
+	"- One known work (abstract, references, citing works, retraction status): paper_details, with a DOI, arXiv id, OpenAlex W-id, or title.",
+	"- Resolving an author, venue, or institution to an OpenAlex id: entity_lookup.",
+	"- Getting the PDF: paper_download. BibTeX: paper_bibtex.",
+	"- OpenReview venues (ICLR / NeurIPS / ICML / TMLR): openreview_search covers submissions OpenAlex does not have yet; openreview_paper reads one and can save its PDF.",
+	"- web_search stays for news, blogs, docs, and anything OpenAlex does not index.",
+].join("\n");
+
 function apply(ctx) {
+	const systemPrompt = ctx.get("systemPrompt");
+	if (systemPrompt !== undefined) {
+		ctx.effect(() => systemPrompt.section({
+			name: "openalex4dsh:academic-search-policy",
+			order: 1990,
+			text: ACADEMIC_SEARCH_POLICY,
+		}), "openalex4dsh: academic search policy");
+	}
+
 	ctx.tools.register({
 		name: "paper_search",
-		description: "Search OpenAlex works with native parameters. Pass filter (comma-separated key:value segments, validated against the OpenAlex properties registry — known keys include publication_year, open_access.is_oa, authorships.author.orcid, primary_location.source.id, cites:<W-id>), search (full-text), sort, group_by, select, per_page (1-100, default 25), page (page × per_page ≤ 10,000), include_pulled, corpus (core/expansion/all). Returns the total count plus trimmed records per work (id, doi, title, first authors, venue + type, year, citations, arXiv id, OA-pdf availability, retracted/pulled flags, biblio) and raw group_by output when requested.",
+		description: "Find academic papers by topic, author, venue, year, or citation links — use this INSTEAD of web_search for literature discovery: results carry DOI, arXiv id, venue, year, citation counts and OA-PDF availability, which web snippets lack. Minimal call: {search: \"topic\", sort: \"cited_by_count:desc\"}. Search OpenAlex works with native parameters. Pass filter (comma-separated key:value segments, validated against the OpenAlex properties registry — known keys include publication_year, open_access.is_oa, authorships.author.orcid, primary_location.source.id, cites:<W-id>), search (full-text), sort, group_by, select, per_page (1-100, default 25), page (page × per_page ≤ 10,000), include_pulled, corpus (core/expansion/all). Returns the total count plus trimmed records per work (id, doi, title, first authors, venue + type, year, citations, arXiv id, OA-pdf availability, retracted/pulled flags, biblio) and raw group_by output when requested.",
 		parameters: SEARCH_PARAMETERS,
 		output: { schema: SEARCH_OUTPUT, render: (_args, value) => renderPaperSearch(value) },
 		timeoutMs: 120_000,
@@ -2203,7 +3514,7 @@ function apply(ctx) {
 
 	ctx.tools.register({
 		name: "paper_details",
-		description: "Deep-dive one paper by ref: DOI (10.…), OpenAlex id (W…), arXiv id (arXiv: prefix / version optional), or paper title. Resolution order DOI → OpenAlex id → arXiv → title search → full-text fallback; an ambiguous title returns the candidate list instead of guessing. Returns full metadata, the reconstructed abstract, the first page of citing works, batch-resolved references (≤200), retraction/pull status, every PDF source with price, and related/parent/lineage version relations (annotated, never merged). To import into Zotero, call the zotero MCP tools with the returned doi or arXiv id — this plugin never writes to Zotero.",
+		description: "Read one paper in depth — reach for this before web_fetch when the question is about a specific paper. Deep-dive one paper by ref: DOI (10.…), OpenAlex id (W…), arXiv id (arXiv: prefix / version optional), or paper title. Resolution order DOI → OpenAlex id → arXiv → title search → full-text fallback; an ambiguous title returns the candidate list instead of guessing. Returns full metadata, the reconstructed abstract, the first page of citing works, batch-resolved references (≤200), retraction/pull status, every PDF source with price, and related/parent/lineage version relations (annotated, never merged). To file it into Zotero: paper_download with save_to_zotero, or the bundled zotero MCP tools (mcp__openalex4zotero_stdio__*) with the returned doi or arXiv id.",
 		parameters: DETAILS_PARAMETERS,
 		output: { schema: DETAILS_OUTPUT, render: (args, value) => renderPaperDetails(args, value) },
 		timeoutMs: 120_000,
@@ -2214,7 +3525,7 @@ function apply(ctx) {
 
 	ctx.tools.register({
 		name: "paper_download",
-		description: "Resolve a work (same ref rules as paper_details: DOI, OpenAlex id, arXiv id, or title) and download its PDF into <workspace>/papers/{FirstAuthorFamily}-{year}-{slug}.pdf. Candidate chain, first success wins: CVF direct link (thecvf.com) → CVF open-access search hit → best OA location → OpenAlex OA archive ($0.01) → arXiv → remaining OA locations; every candidate is validated as a real PDF, and the whole run is capped by a wall-clock budget. An existing target file is never overwritten (status \"exists\"). Returns the absolute path, a zotero_path (WSL UNC form for the Windows-side Zotero), source, cost, and byte size, plus the work's OpenAlex keywords and a fixed next_step_hint reminding the agent to auto-classify the entry by keywords when it later imports the paper into reference-management software. Supports background:true or wait_ms:N: the call returns immediately with {status: \"running\", job_id} while the download continues in a background job — completion notifies the session automatically, job_output reads progress, and job_kill cancels.",
+		description: "Resolve a work (same ref rules as paper_details: DOI, OpenAlex id, arXiv id, or title) and download its PDF into <workspace>/papers/{FirstAuthorFamily}-{year}-{slug}.pdf. Candidate chain, first success wins: CVF direct link (thecvf.com) → CVF open-access search hit → best OA location → OpenAlex OA archive ($0.01) → arXiv → remaining OA locations; every candidate is validated as a real PDF, and the whole run is capped by a wall-clock budget. An existing target file is never overwritten (status \"exists\"). Returns the absolute path, a zotero_path (WSL UNC form for the Windows-side Zotero), source, cost, and byte size, plus the work's OpenAlex keywords and a fixed next_step_hint. With save_to_zotero: true the paper is also filed into Zotero through the bundled Zotero MCP server (add_item with the local PDF attached, DOI/arXiv identifier or full OpenAlex metadata, keywords as tags, optional zotero_collection) — the local copy is always kept as cache, and the save outcome (zotero.item_key or zotero.error) never fails the download. Supports background:true or wait_ms:N: the call returns immediately with {status: \"running\", job_id} while the download continues in a background job — completion notifies the session automatically, job_output reads progress, and job_kill cancels.",
 		parameters: DOWNLOAD_PARAMETERS,
 		output: { schema: DOWNLOAD_OUTPUT, render: (_args, value) => renderPaperDownload(value) },
 		// Budget-bounded loop (DOWNLOAD_TIME_BUDGET_MS = 720s) plus headroom for
@@ -2227,7 +3538,7 @@ function apply(ctx) {
 
 	ctx.tools.register({
 		name: "zotero_import_path",
-		description: "Translate a local file path (e.g. a paper_download result) into one the Zotero host can read. Under WSL the Windows-side Zotero cannot resolve /home/... paths; this returns the UNC form \\\\wsl.localhost\\<distro>\\... to pass to the zotero MCP write_item import action (filePath + linkMode=imported_file). Read-only path resolution — this plugin never writes to Zotero.",
+		description: "Translate a local file path (e.g. a paper_download result) into one the Zotero host can read. Under WSL the Windows-side Zotero cannot resolve /home/... paths; this returns the UNC form \\\\wsl.localhost\\<distro>\\... to pass to a zotero MCP write action (filePath + linkMode=imported_file). This tool itself only resolves paths — it never writes; Zotero writes go through the bundled zotero MCP server (mcp__openalex4zotero_stdio__*) or paper_download save_to_zotero.",
 		parameters: ZOTERO_PATH_PARAMETERS,
 		output: { schema: ZOTERO_PATH_OUTPUT, render: (_args, value) => renderZoteroPath(value) },
 		timeoutMs: 10_000,
@@ -2238,12 +3549,45 @@ function apply(ctx) {
 
 	ctx.tools.register({
 		name: "paper_bibtex",
-		description: "Export 1–50 works as BibTeX text (the deliverable; no files written). ids must be DOIs (10.…) or OpenAlex ids (W…); for arXiv papers use DOI 10.48550/arXiv.<id>. Entry types are chosen deterministically (conference → @inproceedings, book → @book, arXiv preprint/repository → @misc with eprint, journal/article → @article, else @misc); each entry is enriched from Crossref (publisher, location, ISBN, conference note) when possible, with an explicit comment line when enrichment is unavailable. Import into Zotero via the zotero MCP tools if needed — this plugin never writes to Zotero.",
+		description: "Export 1–50 works as BibTeX text (the deliverable; no files written). ids must be DOIs (10.…) or OpenAlex ids (W…); for arXiv papers use DOI 10.48550/arXiv.<id>. Entry types are chosen deterministically (conference → @inproceedings, book → @book, arXiv preprint/repository → @misc with eprint, journal/article → @article, else @misc); each entry is enriched from Crossref (publisher, location, ISBN, conference note) when possible, with an explicit comment line when enrichment is unavailable. Import into Zotero via the bundled zotero MCP tools (mcp__openalex4zotero_stdio__*) if needed.",
 		parameters: BIBTEX_PARAMETERS,
 		output: { schema: BIBTEX_OUTPUT, render: (_args, value) => renderPaperBibtex(value) },
 		timeoutMs: 300_000,
 		async execute(args) {
 			return await executePaperBibtex(ctx, args);
+		}
+	});
+
+	ctx.tools.register({
+		name: "zotero_retype_item",
+		description: "Change a Zotero item's type. Zotero makes itemType immutable, so this recreates the item under the target type (title, creators, fields, abstract, tags and collections carried over), re-attaches its PDFs, then moves the source item to the Zotero trash. Use it when a record landed as a preprint but is really a conferencePaper / journalArticle. Returns the new key; the old key is in the trash.",
+		parameters: ZOTERO_RETYPE_PARAMETERS,
+		output: { schema: ZOTERO_RETYPE_OUTPUT, render: (_args, value) => renderZoteroRetype(value) },
+		timeoutMs: 300_000,
+		async execute(args) {
+			return await executeZoteroRetype(args);
+		}
+	});
+
+	ctx.tools.register({
+		name: "openreview_search",
+		description: "Search OpenReview (ICLR / NeurIPS / ICML / TMLR submissions and preprints) by keyword or title prefix — the venue OpenAlex lags on, often by months before a DOI exists. Returns note ids, venue, year, authors, an abstract excerpt and forum links; results are re-ranked locally because the API's own ordering is unreliable. Pass venue (e.g. 'ICLR.cc/2025/Conference') to scope it. For one paper's details, decision, ratings or PDF use openreview_paper.",
+		parameters: OPENREVIEW_PARAMETERS,
+		output: { schema: OPENREVIEW_OUTPUT, render: (_args, value) => renderOpenReviewSearch(value) },
+		timeoutMs: 120_000,
+		async execute(args) {
+			return await executeOpenReviewSearch(args);
+		}
+	});
+
+	ctx.tools.register({
+		name: "openreview_paper",
+		description: "Read one OpenReview submission by note/forum id or URL: title, authors, venue, year, abstract, decision, review ratings and links. With download:true it saves the camera-ready PDF into <workspace>/papers/ — that path needs OpenReview credentials (OPENREVIEW_TOKEN, or ~/.dsh/openreview.json holding {\"token\":\"...\"} or user+password), because anonymous requests are challenge-gated.",
+		parameters: OPENREVIEW_PAPER_PARAMETERS,
+		output: { schema: OPENREVIEW_PAPER_OUTPUT, render: (_args, value) => renderOpenReviewPaper(value) },
+		timeoutMs: 120_000,
+		async execute(args, exec) {
+			return await executeOpenReviewPaper(ctx, args, exec);
 		}
 	});
 
@@ -2257,6 +3601,17 @@ function apply(ctx) {
 			return await executeEntityLookup(ctx, args);
 		}
 	});
+
+	// Zotero panel data plane. Fault-isolated: compositions without a
+	// webServer service simply never mount the routes.
+	const webServerHost = ctx.get("webServer");
+	if (webServerHost !== undefined) {
+		registerZoteroPanelHttp(webServerHost, ctx);
+	} else {
+		ctx.inject(["webServer"], (sub) => {
+			registerZoteroPanelHttp(sub.webServer, sub);
+		});
+	}
 }
 
 const inject = ["tools", "jobs"];
