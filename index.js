@@ -7,18 +7,16 @@ import { fileURLToPath } from "node:url";
 
 const API_ROOT = "https://api.openalex.org";
 const CONTENT_ROOT = "https://content.openalex.org";
-const CROSSREF_ROOT = "https://api.crossref.org";
-const CROSSREF_USER_AGENT = "OpenAlex4DSH/2.0 (DSH plugin; BibTeX enrichment for the OpenAlex4DSH tools)";
 const MAX_PER_PAGE = 100;
 const MAX_DEEP_PAGING = 10_000;
+/** Hard ceilings of the OpenReview api2 note search (page size and offset). */
+const OPENREVIEW_LIMIT_MAX = 50;
+const OPENREVIEW_OFFSET_MAX = 950;
 const REQUEST_TIMEOUT_MS = 60_000;
 const DOWNLOAD_TIMEOUT_MS = 180_000;
 const MAX_RETRIES = 3;
 const REFERENCE_CAP = 200;
 const REFERENCE_CHUNK = 100;
-const BIBTEX_BATCH_MAX = 50;
-/** Wall-clock budget for one paper_bibtex call; stays under its 300s tool timeout. */
-const BIBTEX_TIME_BUDGET_MS = 240_000;
 /** Wall-clock budget for one paper_download call. The clock starts before work
  * resolution, so resolution and the CVF search probes consume it too; every
  * download attempt is then capped by the budget still left, so trailing
@@ -40,14 +38,6 @@ const CJK_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Scr
 const SPECIAL_FILTER_KEYS = new Set(["cites"]);
 
 const ENTITY_TYPES = new Set(["author", "source", "publisher", "institution"]);
-
-const TITLE_STOPWORDS = new Set([
-	"a", "an", "the", "on", "of", "in", "for", "with", "and", "or", "to",
-	"toward", "towards", "via", "from", "by", "this", "these", "those",
-	"is", "are", "was", "were", "be", "we", "you", "their", "its", "it",
-	"as", "at", "into", "about", "above", "after", "before", "between",
-	"through", "against", "during", "but", "however", "thus", "therefore"
-]);
 
 /** Resolve the OpenAlex API key from the DSH credential store only (set from
  * the plugin's settings page). Without a stored key, requests run under
@@ -306,6 +296,41 @@ function trimWorkDetail(work) {
 	};
 }
 
+/** One OpenReview note in the paper_search record shape. cited_by_count stays 0
+ * because OpenReview reports no citation counts, and oa_pdf stays false because
+ * a challenge-gated PDF is not something paper_download can fetch — the link
+ * travels in the openreview block instead. */
+function trimOpenReviewNote(note) {
+	const venue = str(note.venue);
+	const venueId = str(note.venue_id);
+	const authors = Array.isArray(note.authors) ? note.authors.slice(0, 10) : [];
+	return {
+		id: note.id,
+		doi: "",
+		title: note.title,
+		year: note.year,
+		authors,
+		source_name: venue !== "" ? venue : venueId,
+		source_type: "",
+		cited_by_count: 0,
+		arxiv_id: "",
+		oa_pdf: false,
+		is_retracted: false,
+		is_pulled: false,
+		biblio: { volume: null, issue: null, first_page: null, last_page: null },
+		source: "openreview",
+		openreview: {
+			note_id: str(note.id),
+			forum_id: str(note.forum_id),
+			venue: venue !== "" ? venue : null,
+			venue_id: venueId !== "" ? venueId : null,
+			decision: strOrNull(note.decision),
+			forum_url: str(note.forum_url),
+			pdf_url: strOrNull(note.pdf_url)
+		}
+	};
+}
+
 /** Reconstruct the abstract text from abstract_inverted_index. */
 function reconstructAbstract(inverted) {
 	if (inverted === null || typeof inverted !== "object") return "";
@@ -540,6 +565,9 @@ async function resolveWork(ref, apiKey) {
 /* Tool 1: paper_search                                                */
 /* ------------------------------------------------------------------ */
 
+/** Which source(s) paper_search may query; "both" runs OpenAlex and OpenReview. */
+const SEARCH_SOURCES = new Set(["both", "openalex", "openreview"]);
+
 const SEARCH_PARAMETERS = {
 	type: "object",
 	additionalProperties: false,
@@ -582,6 +610,15 @@ const SEARCH_PARAMETERS = {
 		corpus: {
 			type: "string",
 			description: "Corpus restriction passed through, e.g. 'core', 'expansion', or 'all'."
+		},
+		source: {
+			type: "string",
+			enum: ["both", "openalex", "openreview"],
+			description: "Where to search: \"both\" (default — OpenAlex and OpenReview in parallel; works found in both are merged, deduped by DOI when both sides carry one and by normalized title otherwise), \"openalex\" only, or \"openreview\" only (ICLR/NeurIPS/ICML/TMLR submissions OpenAlex lags on; needs search). Each record carries its origin in `source`; `venue` scopes the OpenReview leg when it runs."
+		},
+		venue: {
+			type: "string",
+			description: "OpenReview group to scope the search to, e.g. \"ICLR.cc/2025/Conference\". Only used when the OpenReview leg runs (source \"both\" or \"openreview\"); ignored otherwise."
 		}
 	},
 	required: []
@@ -602,7 +639,9 @@ const WORK_SCHEMA = {
 		oa_pdf: { type: "boolean" },
 		is_retracted: { type: "boolean" },
 		is_pulled: { type: "boolean" },
-		biblio: { type: "object" }
+		biblio: { type: "object" },
+		source: { type: "string", description: "Record origin: \"openalex\", \"openreview\", or \"both\" when the two sources met on one work." },
+		openreview: { oneOf: [{ type: "object" }, { type: "null" }], description: "OpenReview specifics (note/forum id, venue group, decision when public); null for OpenAlex-only records." }
 	}
 };
 
@@ -614,16 +653,33 @@ const SEARCH_OUTPUT = {
 		per_page: { type: "integer" },
 		filter: { type: "string" },
 		works: { type: "array", items: WORK_SCHEMA },
-		group_by: { type: "array" }
+		group_by: { type: "array" },
+		source: { type: "string", description: "Which sources ran: \"both\", \"openalex\" or \"openreview\"." },
+		openreview_total: { oneOf: [{ type: "integer" }, { type: "null" }], description: "OpenReview hits when that source ran; null otherwise." },
+		openalex_error: { type: "string", description: "Set only in \"both\" mode when the OpenAlex leg failed; the works then come from OpenReview alone." },
+		openreview_error: { type: "string", description: "Set only in \"both\" mode when the OpenReview leg failed; the works then come from OpenAlex alone." }
 	}
 };
 
 function renderPaperSearch(value) {
 	const lines = [];
+	const sources = value.source === undefined ? "openalex" : value.source;
+	const label = sources === "both" ? "OpenAlex + OpenReview" : sources === "openreview" ? "OpenReview" : "OpenAlex";
 	const pages = value.per_page > 0 ? Math.max(1, Math.ceil(value.total / value.per_page)) : 1;
 	lines.push(
-		`OpenAlex search — ${String(value.total)} total works, page ${String(value.page)}/${String(pages)} (per_page ${String(value.per_page)}), filter: ${value.filter}`
+		`${label} search — ${String(value.total)} total works, page ${String(value.page)}/${String(pages)} (per_page ${String(value.per_page)}), filter: ${value.filter}`
 	);
+	if (sources !== "openalex") {
+		lines.push(`OpenReview: ${value.openreview_total === null ? "0" : String(value.openreview_total)} notes (re-ranked locally; the API's own ordering is unreliable)`);
+	}
+	if (typeof value.openalex_error === "string" && value.openalex_error !== "") {
+		const viaOpenreview = value.works.some((work) => work.source !== "openalex");
+		lines.push(`OpenAlex leg failed: ${value.openalex_error}${viaOpenreview ? " — showing the OpenReview results only." : ""}`);
+	}
+	if (typeof value.openreview_error === "string" && value.openreview_error !== "") {
+		const viaOpenalex = value.works.some((work) => work.source !== "openreview");
+		lines.push(`OpenReview leg failed: ${value.openreview_error}${viaOpenalex ? " — showing the OpenAlex results only." : ""}`);
+	}
 	lines.push("");
 	if (value.works.length === 0) {
 		lines.push("(no works matched)");
@@ -638,7 +694,8 @@ function renderPaperSearch(value) {
 			parts.push(work.source_type === "" ? work.source_name : `${work.source_name} (${work.source_type})`);
 		}
 		if (work.year !== null) parts.push(String(work.year));
-		parts.push(`cited ${String(work.cited_by_count)}`);
+		// OpenReview records carry no citation count, so "cited 0" would be a lie.
+		if (work.source !== "openreview") parts.push(`cited ${String(work.cited_by_count)}`);
 		const ids = [];
 		if (work.doi !== "") ids.push(`doi:${work.doi}`);
 		if (work.arxiv_id !== "") ids.push(`arXiv:${work.arxiv_id}`);
@@ -646,14 +703,19 @@ function renderPaperSearch(value) {
 		parts.push(work.oa_pdf ? "OA-pdf yes" : "OA-pdf no");
 		if (work.is_retracted) parts.push("[retracted]");
 		if (work.is_pulled) parts.push("[pulled]");
+		if (work.source !== undefined && work.source !== "openalex") {
+			parts.push(`[${work.source === "both" ? "openalex+openreview" : "openreview"}]`);
+		}
 		lines.push(parts.join(" — "));
+		const forumUrl = work.openreview === null || work.openreview === undefined ? "" : str(work.openreview.forum_url);
+		if (forumUrl !== "") lines.push(`   ${forumUrl}`);
 	});
 	if (Array.isArray(value.group_by) && value.group_by.length > 0) {
 		lines.push("");
 		lines.push("Groups:");
 		for (const group of value.group_by) {
-			const label = str(group?.key_display_name) !== "" ? str(group.key_display_name) : str(group?.key);
-			lines.push(`- ${label === "" ? "?" : label}: ${String(group?.count ?? 0)}`);
+			const groupLabel = str(group?.key_display_name) !== "" ? str(group.key_display_name) : str(group?.key);
+			lines.push(`- ${groupLabel === "" ? "?" : groupLabel}: ${String(group?.count ?? 0)}`);
 		}
 	}
 	return [{ type: "text", text: lines.join("\n") }];
@@ -661,6 +723,10 @@ function renderPaperSearch(value) {
 
 async function executePaperSearch(ctx, args) {
 	const apiKey = await resolveApiKey(ctx);
+	const source = args.source === undefined ? "both" : str(args.source);
+	if (!SEARCH_SOURCES.has(source)) {
+		throw new Error(`source must be "both", "openalex" or "openreview" (got ${JSON.stringify(args.source)})`);
+	}
 	const perPage = args.per_page === undefined ? 25 : Number(args.per_page);
 	if (!Number.isInteger(perPage) || perPage < 1 || perPage > MAX_PER_PAGE) {
 		throw new Error(`per_page must be an integer between 1 and ${String(MAX_PER_PAGE)} (got ${String(args.per_page)})`);
@@ -669,13 +735,110 @@ async function executePaperSearch(ctx, args) {
 	if (!Number.isInteger(page) || page < 1) {
 		throw new Error(`page must be an integer >= 1 (got ${String(args.page)})`);
 	}
-	if (page * perPage > MAX_DEEP_PAGING) {
+	const term = str(args.search);
+	// OpenReview has no filter-only query: without a term it cannot run at all.
+	// "openreview" then fails loudly; "both" quietly keeps the OpenAlex half.
+	const wantOpenreview = source !== "openalex" && term !== "";
+	if (source === "openreview" && term === "") {
+		throw new Error("source \"openreview\" needs a search term — OpenReview has no filter-only query");
+	}
+	const wantOpenalex = source !== "openreview";
+	if (wantOpenalex && page * perPage > MAX_DEEP_PAGING) {
 		throw new Error(
 			`page × per_page = ${String(page * perPage)} exceeds the OpenAlex deep-paging limit of ${String(MAX_DEEP_PAGING)}; narrow the filter instead`
 		);
 	}
 	const filter = str(args.filter);
 	if (filter !== "") await validateFilterKeys(filter);
+
+	const [openalexSettled, openreviewSettled] = await Promise.allSettled([
+		wantOpenalex ? openAlexWorks(apiKey, { args, filter, perPage, page }) : Promise.resolve(null),
+		wantOpenreview
+			? executeOpenReviewSearch({
+				term,
+				venue: str(args.venue),
+				limit: Math.min(perPage, OPENREVIEW_LIMIT_MAX),
+				offset: Math.min((page - 1) * Math.min(perPage, OPENREVIEW_LIMIT_MAX), OPENREVIEW_OFFSET_MAX)
+			})
+			: Promise.resolve(null)
+	]);
+	const legError = (settled) => (settled.status === "rejected"
+		? (settled.reason instanceof Error ? settled.reason.message : String(settled.reason))
+		: null);
+	const openalexError = legError(openalexSettled);
+	const openreviewError = legError(openreviewSettled);
+	const openalexData = openalexSettled.status === "fulfilled" ? openalexSettled.value : null;
+	const openreview = openreviewSettled.status === "fulfilled" ? openreviewSettled.value : null;
+	// A single-source call fails loudly, as before. Under "both" one broken
+	// side must not sink the healthy one: the failure is reported through the
+	// *_error fields below instead of throwing.
+	const failures = [
+		openalexError === null ? null : `OpenAlex: ${openalexError}`,
+		openreviewError === null ? null : `OpenReview: ${openreviewError}`
+	].filter((part) => part !== null);
+	if (failures.length > 0 && (failures.length > 1 || source !== "both")) {
+		throw new Error(failures.join("; "));
+	}
+
+	// Cross-source dedupe: match on DOI when both sides carry one, else on the
+	// normalized title. OpenReview search notes carry no DOI today (no doi
+	// field in the note content), so matches normally fall through to the
+	// title; the DOI key stays first in case a note ever carries one.
+	const works = [];
+	const byDoi = new Map();
+	const byTitle = new Map();
+	const remember = (record) => {
+		if (record.doi !== "") byDoi.set(record.doi.toLowerCase(), record);
+		const key = normalizeTitle(record.title);
+		if (key !== "") byTitle.set(key, record);
+	};
+	if (openalexData !== null) {
+		for (const work of Array.isArray(openalexData.results) ? openalexData.results : []) {
+			const record = { ...trimWork(work), source: "openalex", openreview: null };
+			works.push(record);
+			remember(record);
+		}
+	}
+	if (openreview !== null) {
+		for (const note of openreview.notes) {
+			const record = trimOpenReviewNote(note);
+			const doiKey = record.doi.toLowerCase();
+			const titleKey = normalizeTitle(record.title);
+			const match = (doiKey !== "" && byDoi.has(doiKey))
+				? byDoi.get(doiKey)
+				: (titleKey !== "" ? byTitle.get(titleKey) : undefined);
+			if (match === undefined) {
+				works.push(record);
+				remember(record);
+				continue;
+			}
+			// Same work in both sources: keep the richer OpenAlex record, tag it,
+			// and carry the OpenReview specifics over.
+			match.source = "both";
+			match.openreview = record.openreview;
+			if (match.year === null && record.year !== null) match.year = record.year;
+		}
+	}
+
+	const value = {
+		total: openalexData !== null
+			? (typeof openalexData.meta?.count === "number" ? openalexData.meta.count : 0)
+			: (openreview === null ? 0 : (typeof openreview.total === "number" ? openreview.total : openreview.notes.length)),
+		page,
+		per_page: perPage,
+		filter: filter === "" ? "*" : filter,
+		works,
+		source,
+		openreview_total: openreview === null ? null : (typeof openreview.total === "number" ? openreview.total : openreview.notes.length)
+	};
+	if (Array.isArray(openalexData?.group_by)) value.group_by = openalexData.group_by;
+	if (openalexError !== null) value.openalex_error = openalexError;
+	if (openreviewError !== null) value.openreview_error = openreviewError;
+	return value;
+}
+
+/** The OpenAlex half of executePaperSearch: one works request, raw payload. */
+function openAlexWorks(apiKey, { args, filter, perPage, page }) {
 	const params = {
 		filter: filter === "" ? undefined : filter,
 		search: str(args.search) || undefined,
@@ -687,16 +850,7 @@ async function executePaperSearch(ctx, args) {
 	};
 	if (typeof args.include_pulled === "boolean") params.include_pulled = args.include_pulled ? "true" : "false";
 	if (str(args.corpus) !== "") params.corpus = str(args.corpus);
-	const data = await requestJson(worksUrl(apiKey, params));
-	const value = {
-		total: typeof data?.meta?.count === "number" ? data.meta.count : 0,
-		page,
-		per_page: perPage,
-		filter: filter === "" ? "*" : filter,
-		works: (Array.isArray(data?.results) ? data.results : []).map(trimWork)
-	};
-	if (Array.isArray(data?.group_by)) value.group_by = data.group_by;
-	return value;
+	return requestJson(worksUrl(apiKey, params));
 }
 
 /* ------------------------------------------------------------------ */
@@ -709,7 +863,7 @@ const DETAILS_PARAMETERS = {
 	properties: {
 		ref: {
 			type: "string",
-			description: "Work reference: DOI (10.…), OpenAlex id (W…), arXiv id (modern or legacy, optional arXiv: prefix / version), or a paper title."
+			description: "Work reference: DOI (10.…), OpenAlex id (W…), arXiv id (modern or legacy, optional arXiv: prefix / version), a paper title, or an OpenReview note/forum id (or any openreview.net URL) for ICLR / NeurIPS / ICML / TMLR submissions."
 		}
 	},
 	required: ["ref"]
@@ -730,6 +884,7 @@ const DETAILS_OUTPUT = {
 	type: "object",
 	properties: {
 		status: { type: "string", enum: ["ambiguous"] },
+		source: { type: "string", description: "\"openreview\" when the ref resolved through OpenReview instead of OpenAlex." },
 		candidates: { type: "array", items: CANDIDATE_SCHEMA },
 		work: { type: "object" },
 		abstract: { type: "string" },
@@ -737,7 +892,19 @@ const DETAILS_OUTPUT = {
 		references: { type: "object" },
 		retraction: { type: "object" },
 		pdf_sources: { type: "array" },
-		related: { type: "array" }
+		related: { type: "array" },
+		// OpenReview view (source: "openreview"): the note's own fields.
+		id: { type: "string" },
+		title: { type: "string" },
+		authors: { type: "array", items: { type: "string" } },
+		venue: { oneOf: [{ type: "string" }, { type: "null" }] },
+		venue_id: { oneOf: [{ type: "string" }, { type: "null" }] },
+		year: { oneOf: [{ type: "integer" }, { type: "null" }] },
+		decision: { oneOf: [{ type: "string" }, { type: "null" }] },
+		ratings: { type: "array", items: { type: "string" } },
+		reply_count: { type: "integer" },
+		forum_url: { type: "string" },
+		pdf_url: { oneOf: [{ type: "string" }, { type: "null" }] }
 	}
 };
 
@@ -831,7 +998,26 @@ function collectRelated(work) {
 	return related;
 }
 
+/** Text view of an OpenReview note resolved through paper_details. */
+function renderOpenReviewDetails(value) {
+	const lines = [];
+	lines.push(`${value.title === "" ? value.id : value.title} [${value.id}]`);
+	const meta = [value.venue, value.year === null ? null : String(value.year), value.decision === null ? null : `decision: ${value.decision}`]
+		.filter((part) => part !== null && part !== "")
+		.join(" · ");
+	if (meta !== "") lines.push(meta);
+	if (value.authors.length > 0) lines.push(`authors: ${value.authors.join(", ")}`);
+	if (value.ratings.length > 0) lines.push(`ratings: ${value.ratings.join(", ")} (${String(value.reply_count)} replies)`);
+	else if (value.reply_count > 0) lines.push(`${String(value.reply_count)} replies (no public ratings)`);
+	if (value.abstract !== null) lines.push("", value.abstract.slice(0, 1200) + (value.abstract.length > 1200 ? "…" : ""));
+	lines.push("", value.forum_url);
+	if (value.pdf_url !== null) lines.push(`pdf: ${value.pdf_url} (OpenReview challenge-gates attachments; paper_download does not fetch OpenReview)`);
+	else lines.push("No PDF link on the note; paper_download does not fetch OpenReview — use the forum link or arXiv.");
+	return [{ type: "text", text: lines.join("\n") }];
+}
+
 function renderPaperDetails(args, value) {
+	if (value.source === "openreview") return renderOpenReviewDetails(value);
 	if (value.status === "ambiguous") {
 		const lines = [
 			`"${str(args?.ref)}" matches multiple works — pass the exact OpenAlex id or DOI. Candidates:`,
@@ -929,6 +1115,12 @@ function renderPaperDetails(args, value) {
 async function executePaperDetails(ctx, args) {
 	const apiKey = await resolveApiKey(ctx);
 	const ref = str(args.ref);
+	// OpenReview-shaped refs are resolved there first; a 404 falls through to the
+	// OpenAlex chain below, so the DOI → W-id → arXiv → title order is untouched.
+	if (openReviewRefKind(ref) !== null) {
+		const note = await fetchOpenReviewNote(ref);
+		if (note !== null) return { source: "openreview", ...note };
+	}
 	const resolved = await resolveWork(ref, apiKey);
 	if (resolved.ambiguous !== undefined) {
 		return { status: "ambiguous", candidates: resolved.ambiguous };
@@ -1927,316 +2119,7 @@ async function executeZoteroPath(ctx, args) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Tool 4: paper_bibtex                                                */
-/* ------------------------------------------------------------------ */
-
-const BIBTEX_PARAMETERS = {
-	type: "object",
-	additionalProperties: false,
-	properties: {
-		ids: {
-			type: "array",
-			items: { type: "string" },
-			minItems: 1,
-			maxItems: 50,
-			description: "1–50 DOIs (10.…) or OpenAlex ids (W…). For arXiv papers pass DOI 10.48550/arXiv.<id>."
-		}
-	},
-	required: ["ids"]
-};
-
-const BIBTEX_OUTPUT = {
-	type: "object",
-	properties: {
-		bibtex: { type: "string" },
-		entries: {
-			type: "array",
-			items: {
-				type: "object",
-				properties: {
-					citation_key: { type: "string" },
-					ref: { type: "string" },
-					type: { type: "string" },
-					enriched: { type: "boolean" }
-				}
-			}
-		},
-		enriched: { type: "integer" },
-		failed: { type: "array", items: { type: "string" } }
-	},
-	required: ["bibtex", "entries", "enriched", "failed"]
-};
-
-/** Fetch + defensively parse one Crossref record; null on any failure. */
-async function fetchCrossref(doi) {
-	if (doi === "") return null;
-	try {
-		const response = await fetch(`${CROSSREF_ROOT}/works/${encodeURIComponent(doi)}`, {
-			headers: { "User-Agent": CROSSREF_USER_AGENT },
-			signal: AbortSignal.timeout(15_000)
-		});
-		if (!response.ok) return null;
-		const data = await response.json();
-		return parseCrossrefMessage(data?.message);
-	} catch {
-		return null;
-	}
-}
-
-function parseCrossrefMessage(message) {
-	const out = {
-		publisher: "",
-		location: "",
-		isbn: "",
-		authors: [],
-		volume: "",
-		issue: "",
-		page: "",
-		containerTitle: "",
-		title: "",
-		conference: null,
-		year: null
-	};
-	const strOf = (value) => (typeof value === "string" ? value.trim() : "");
-	if (message === null || typeof message !== "object") return out;
-	out.publisher = strOf(message.publisher);
-	out.location = strOf(message["publisher-location"]);
-	out.isbn = Array.isArray(message.ISBN) && typeof message.ISBN[0] === "string" ? message.ISBN[0].trim() : "";
-	out.volume = strOf(message.volume);
-	out.issue = strOf(message.issue);
-	out.page = strOf(message.page);
-	out.containerTitle = Array.isArray(message["container-title"]) ? strOf(message["container-title"][0]) : "";
-	out.title = Array.isArray(message.title) ? strOf(message.title[0]) : "";
-	if (Array.isArray(message.author)) {
-		out.authors = message.author
-			.map((author) => ({
-				given: strOf(author?.given),
-				family: strOf(author?.family),
-				name: strOf(author?.name)
-			}))
-			.filter((author) => author.given !== "" || author.family !== "" || author.name !== "");
-	}
-	const conference = message.conference;
-	if (conference !== null && typeof conference === "object") {
-		const parsed = {
-			name: strOf(conference.name),
-			location: strOf(conference.location),
-			date: strOf(conference.date)
-		};
-		if (parsed.name !== "" || parsed.location !== "" || parsed.date !== "") out.conference = parsed;
-	}
-	const yearFrom = (part) => {
-		const year = part?.["date-parts"]?.[0]?.[0];
-		return typeof year === "number" ? year : null;
-	};
-	out.year =
-		yearFrom(message["published-print"]) ??
-		yearFrom(message["published-online"]) ??
-		yearFrom(message.published);
-	return out;
-}
-
-/** BibTeX string escaping for &, %, #, _ (braces pass through untouched). */
-function escapeBibtex(text) {
-	return String(text)
-		.replace(/&/g, "\\&")
-		.replace(/%/g, "\\%")
-		.replace(/#/g, "\\#")
-		.replace(/_/g, "\\_");
-}
-
-/** OpenAlex display name → "Family, Given" (CJK kept whole). */
-function splitAuthorName(name) {
-	const text = String(name).trim();
-	if (CJK_PATTERN.test(text)) return text.replace(/\s+/g, "");
-	const tokens = text.split(/\s+/).filter((token) => token !== "");
-	if (tokens.length <= 1) return tokens.join("");
-	return `${tokens[tokens.length - 1]}, ${tokens.slice(0, -1).join(" ")}`;
-}
-
-function bibtexAuthors(work, crossref) {
-	if (crossref !== null && crossref.authors.length > 0) {
-		return crossref.authors
-			.map((author) => {
-				if (author.family !== "" && author.given !== "") return `${author.family}, ${author.given}`;
-				if (author.family !== "") return author.family;
-				return author.name;
-			})
-			.join(" and ");
-	}
-	return authorNames(work).map(splitAuthorName).join(" and ");
-}
-
-/** Family-name part of a display name (last token; CJK names kept whole). */
-function authorFamily(name) {
-	const text = String(name).trim();
-	if (text === "") return "";
-	if (CJK_PATTERN.test(text)) return text.replace(/\s+/g, "");
-	const tokens = text.split(/\s+/).filter((token) => token !== "");
-	return tokens.length > 0 ? tokens[tokens.length - 1] : "";
-}
-
-function firstTitleWord(title) {
-	const words = String(title).toLowerCase().match(/[a-z0-9]+/g) ?? [];
-	for (const word of words) {
-		if (!TITLE_STOPWORDS.has(word)) return word;
-	}
-	return words.length > 0 ? words[0] : "";
-}
-
-function authorKeyPart(name) {
-	const part = String(name).toLowerCase().replace(/[^a-z0-9]/g, "");
-	return part === "" ? "anon" : part;
-}
-
-/** {family}{year}{first-non-stopword} uniquified with a/b/c… within the batch. */
-function citationKey(firstAuthorName, year, title, usedKeys) {
-	const yearPart = typeof year === "number" ? String(year) : "";
-	let base = `${authorKeyPart(authorFamily(firstAuthorName))}${yearPart}${firstTitleWord(title)}`;
-	if (base === "") base = "paper";
-	const alphabet = "abcdefghijklmnopqrstuvwxyz";
-	let key = base;
-	for (let index = 0; usedKeys.has(key) && index < alphabet.length; index += 1) {
-		key = base + alphabet[index];
-	}
-	if (usedKeys.has(key)) key = `${base}${Date.now()}`;
-	usedKeys.add(key);
-	return key;
-}
-
-/** Assemble one BibTeX entry; deterministic field order. */
-function buildBibtexEntry(ref, work, crossref, usedKeys) {
-	const enriched = crossref !== null;
-	const source = primarySource(work);
-	const arxiv = arxivBareId(work.ids?.arxiv);
-	const type =
-		source.type === "conference" ? "inproceedings"
-		: workType(work) === "book" ? "book"
-		: arxiv !== "" && (workType(work) === "preprint" || source.type === "repository") ? "misc-arxiv"
-		: source.type === "journal" || workType(work) === "article" ? "article"
-		: "misc";
-	const entryType = type === "misc-arxiv" ? "misc" : type;
-	const key = citationKey(authorNames(work)[0] ?? "", typeof work.publication_year === "number" ? work.publication_year : crossref?.year ?? null, str(work.title ?? work.display_name), usedKeys);
-	const year = typeof work.publication_year === "number" ? work.publication_year : crossref?.year ?? null;
-	const lines = [];
-	lines.push(`@${entryType}{${key},`);
-	const add = (field, value) => {
-		if (value !== "" && value !== null && value !== undefined) lines.push(`\t${field} = {${value}},`);
-	};
-	add("title", escapeBibtex(str(work.title ?? work.display_name)));
-	add("author", bibtexAuthors(work, crossref));
-	if (type === "inproceedings") {
-		add("booktitle", escapeBibtex(source.name !== "" ? source.name : crossref?.containerTitle ?? ""));
-	} else if (type === "article") {
-		add("journal", escapeBibtex(source.name !== "" ? source.name : crossref?.containerTitle ?? ""));
-	}
-	const volume = strOrNull(work.biblio?.volume) ?? crossref?.volume ?? "";
-	const issue = strOrNull(work.biblio?.issue) ?? crossref?.issue ?? "";
-	const firstPage = strOrNull(work.biblio?.first_page);
-	const lastPage = strOrNull(work.biblio?.last_page);
-	const pages = firstPage !== null
-		? (lastPage !== null ? `${firstPage}--${lastPage}` : firstPage)
-		: crossref?.page ?? "";
-	add("volume", volume);
-	add("number", issue);
-	add("pages", pages);
-	if (year !== null) add("year", String(year));
-	{
-		const hostName = str(work.primary_location?.source?.host_organization_name);
-		add("publisher", escapeBibtex(type === "book" ? crossref?.publisher ?? hostName : crossref?.publisher ?? ""));
-		add("address", escapeBibtex(crossref?.location ?? ""));
-		add("isbn", crossref?.isbn ?? "");
-	}
-	if ((type === "misc" || type === "misc-arxiv") && arxiv !== "") {
-		add("eprint", arxiv);
-		lines.push("\tarchivePrefix = {arXiv},");
-	}
-	if (type === "inproceedings" && crossref?.conference !== null && crossref?.conference !== undefined) {
-		const note = [crossref.conference.name, crossref.conference.location, crossref.conference.date]
-			.filter((part) => part !== "")
-			.join(", ");
-		if (note !== "") add("note", escapeBibtex(note));
-	}
-	const doi = bareDoi(work.doi);
-	add("doi", doi);
-	if (doi !== "") add("url", `https://doi.org/${doi}`);
-	lines.push("}");
-	const text = lines.join("\n");
-	return {
-		text: enriched ? text : `% crossref enrichment unavailable — fields from OpenAlex only\n${text}`,
-		citationKey: key,
-		ref,
-		type: entryType,
-		enriched
-	};
-}
-
-function renderPaperBibtex(value) {
-	return [{ type: "text", text: value.bibtex }];
-}
-
-async function executePaperBibtex(ctx, args) {
-	const apiKey = await resolveApiKey(ctx);
-	const startedAt = Date.now();
-	const rawIds = Array.isArray(args.ids) ? args.ids : [];
-	if (rawIds.length === 0) throw new Error("ids must contain 1-50 DOIs or OpenAlex ids");
-	if (rawIds.length > BIBTEX_BATCH_MAX) {
-		throw new Error(`ids supports at most ${String(BIBTEX_BATCH_MAX)} entries (got ${String(rawIds.length)})`);
-	}
-	const failed = [];
-	const seen = new Set();
-	const ids = [];
-	for (const raw of rawIds) {
-		const id = typeof raw === "string" ? raw.trim() : "";
-		if (id === "") {
-			failed.push(`${String(raw)}: empty id`);
-			continue;
-		}
-		if (!/^10\./.test(id) && !/^W\d+$/i.test(id)) {
-			failed.push(`${id}: only DOI or OpenAlex ID accepted; for arXiv papers use DOI 10.48550/arXiv.<id>`);
-			continue;
-		}
-		const dedupeKey = id.toLowerCase();
-		if (seen.has(dedupeKey)) continue;
-		seen.add(dedupeKey);
-		ids.push(id);
-	}
-	const entries = [];
-	const usedKeys = new Set();
-	for (const id of ids) {
-		if (Date.now() - startedAt >= BIBTEX_TIME_BUDGET_MS) {
-			failed.push(`${id}: skipped: time budget exhausted`);
-			continue;
-		}
-		try {
-			const path = /^10\./.test(id) ? `doi:${id}` : id;
-			const work = await fetchWorkSingleton(path, apiKey);
-			if (work === null) throw new Error("no OpenAlex work found");
-			const crossrefDoi = bareDoi(work.doi) || (/^10\./.test(id) ? id : "");
-			const crossref = crossrefDoi !== "" ? await fetchCrossref(crossrefDoi) : null;
-			entries.push(buildBibtexEntry(id, work, crossref, usedKeys));
-		} catch (error) {
-			failed.push(`${id}: ${error instanceof Error ? error.message : String(error)}`);
-		}
-	}
-	if (entries.length === 0) {
-		throw new Error(`no entries could be resolved: ${failed.join("; ")}`);
-	}
-	return {
-		bibtex: entries.map((entry) => entry.text).join("\n\n"),
-		entries: entries.map((entry) => ({
-			citation_key: entry.citationKey,
-			ref: entry.ref ?? "",
-			type: entry.type,
-			enriched: entry.enriched
-		})),
-		enriched: entries.filter((entry) => entry.enriched).length,
-		failed
-	};
-}
-
-/* ------------------------------------------------------------------ */
-/* Tool 5: entity_lookup                                               */
+/* Tool 4: entity_lookup                                               */
 /* ------------------------------------------------------------------ */
 
 const ENTITY_PARAMETERS = {
@@ -2493,7 +2376,7 @@ const ZOTERO_PANEL_TOOL_ALLOWLIST = new Set([
 	"panel_refresh",
 	// --- phase 2: write tools ---
 	"add_item", "attach_pdf", "update_item", "add_note", "create_collection",
-	"highlight", "export_bib",
+	"highlight",
 	"authorize_writes", "panel_launch_zotero",
 ]);
 
@@ -3202,70 +3085,6 @@ const OPENREVIEW_API = "https://api2.openreview.net";
 const OPENREVIEW_USER_AGENT = "openalex4dsh/0.2.5 (DeepSeek Harness plugin)";
 const OPENREVIEW_OPEN_MODES = new Set(["terms", "prefix"]);
 
-const OPENREVIEW_PARAMETERS = {
-	type: "object",
-	additionalProperties: false,
-	properties: {
-		term: {
-			type: "string",
-			description: "Search terms. mode 'terms' matches words anywhere in the submission; mode 'prefix' matches a title/abstract prefix and is much more precise when you already know the title."
-		},
-		venue: {
-			type: "string",
-			description: "OpenReview venue group id to restrict to, e.g. 'ICLR.cc/2025/Conference', 'NeurIPS.cc/2024/Conference', 'ICML.cc/2024/Conference'. Omit to search every venue."
-		},
-		mode: {
-			type: "string",
-			enum: ["terms", "prefix"],
-			description: "Search mode: 'terms' (default, broad) or 'prefix' (precise title prefix)."
-		},
-		limit: {
-			type: "integer",
-			minimum: 1,
-			maximum: 50,
-			description: "Results after local re-ranking, 1-50 (default 10)."
-		},
-		offset: {
-			type: "integer",
-			minimum: 0,
-			maximum: 950,
-			description: "Raw API offset for paging (default 0). Applied before re-ranking."
-		}
-	},
-	required: ["term"]
-};
-
-const OPENREVIEW_OUTPUT = {
-	type: "object",
-	properties: {
-		term: { type: "string" },
-		venue: { oneOf: [{ type: "string" }, { type: "null" }] },
-		mode: { type: "string" },
-		total: { oneOf: [{ type: "integer" }, { type: "null" }] },
-		reranked: { type: "boolean" },
-		notes: {
-			type: "array",
-			items: {
-				type: "object",
-				properties: {
-					id: { type: "string" },
-					title: { type: "string" },
-					authors: { type: "array", items: { type: "string" } },
-					venue: { oneOf: [{ type: "string" }, { type: "null" }] },
-					venue_id: { oneOf: [{ type: "string" }, { type: "null" }] },
-					year: { oneOf: [{ type: "integer" }, { type: "null" }] },
-					abstract: { oneOf: [{ type: "string" }, { type: "null" }] },
-					forum_url: { type: "string" },
-					pdf_url: { oneOf: [{ type: "string" }, { type: "null" }] }
-				},
-				required: ["id", "title", "authors", "forum_url"]
-			}
-		},
-		access: { type: "string" }
-	},
-	required: ["term", "notes", "access"]
-};
-
 /** Read one OpenReview content field, which is wrapped as { value }. */
 function openReviewValue(note, key) {
 	const entry = note?.content?.[key];
@@ -3319,12 +3138,12 @@ async function executeOpenReviewSearch(args) {
 	const mode = args.mode === undefined ? "terms" : String(args.mode);
 	if (!OPENREVIEW_OPEN_MODES.has(mode)) throw new Error(`mode must be "terms" or "prefix" (got "${String(args.mode)}")`);
 	let limit = args.limit === undefined ? 10 : Number(args.limit);
-	if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
-		throw new Error(`limit must be an integer between 1 and 50 (got ${String(args.limit)})`);
+	if (!Number.isInteger(limit) || limit < 1 || limit > OPENREVIEW_LIMIT_MAX) {
+		throw new Error(`limit must be an integer between 1 and ${String(OPENREVIEW_LIMIT_MAX)} (got ${String(args.limit)})`);
 	}
 	let offset = args.offset === undefined ? 0 : Number(args.offset);
-	if (!Number.isInteger(offset) || offset < 0 || offset > 950) {
-		throw new Error(`offset must be an integer between 0 and 950 (got ${String(args.offset)})`);
+	if (!Number.isInteger(offset) || offset < 0 || offset > OPENREVIEW_OFFSET_MAX) {
+		throw new Error(`offset must be an integer between 0 and ${String(OPENREVIEW_OFFSET_MAX)} (got ${String(args.offset)})`);
 	}
 	const venue = str(args.venue);
 	const url = new URL(`${OPENREVIEW_API}/notes/search`);
@@ -3350,11 +3169,15 @@ async function executeOpenReviewSearch(args) {
 		const abstract = str(openReviewValue(note, "abstract"));
 		notes.push({
 			id: str(note.id),
+			forum_id: forumId,
 			title,
 			authors: Array.isArray(authors) ? authors.map((author) => String(author)) : [],
 			venue: strOrNull(openReviewValue(note, "venue")),
 			venue_id: strOrNull(openReviewValue(note, "venueid")),
 			year: openReviewYear(note),
+			// Search hits carry no decision; it stays null unless the note itself
+			// announces one.
+			decision: strOrNull(openReviewValue(note, "decision")),
 			abstract: abstract === "" ? null : (abstract.length > 500 ? `${abstract.slice(0, 500)}…` : abstract),
 			forum_url: `https://openreview.net/forum?id=${forumId}`,
 			pdf_url: pdfPath === "" ? null : `https://openreview.net${pdfPath.startsWith("/") ? "" : "/"}${pdfPath}`
@@ -3382,23 +3205,6 @@ async function executeOpenReviewSearch(args) {
 		notes: notes.slice(0, limit),
 		access: "metadata only: OpenReview answers 403 ChallengeRequiredError on /notes?id= and /attachment, so the PDF needs a browser or arXiv. Search results are re-ranked locally because the API's own ordering is unreliable."
 	};
-}
-
-function renderOpenReviewSearch(value) {
-	const lines = [];
-	const scope = value.venue === null ? "all venues" : value.venue;
-	lines.push(`OpenReview "${value.term}" (${value.mode}, ${scope}) — ${String(value.notes.length)} shown${value.total === null ? "" : ` of ~${String(value.total)} API hits`}${value.reranked ? ", locally re-ranked and filtered" : ""}:`);
-	if (value.notes.length === 0) lines.push("(no submissions matched; try mode 'prefix' or drop the venue filter)");
-	value.notes.forEach((note, index) => {
-		const meta = [note.venue, note.year === null ? null : String(note.year), note.authors.slice(0, 3).join(", ") + (note.authors.length > 3 ? " et al." : "")]
-			.filter((part) => part !== null && part !== "")
-			.join(" · ");
-		lines.push(`${String(index + 1)}. ${note.title} [${note.id}]${meta === "" ? "" : ` — ${meta}`}`);
-		lines.push(`   ${note.forum_url}`);
-	});
-	lines.push("");
-	lines.push("PDF: not downloadable from here (OpenReview challenge-gates it) — open the forum link, or use paper_download to get it from arXiv.");
-	return [{ type: "text", text: lines.join("\n") }];
 }
 
 /* ------------------------------------------------------------------ */
@@ -3541,57 +3347,46 @@ function openReviewRatings(replies) {
 	return ratings;
 }
 
-const OPENREVIEW_PAPER_PARAMETERS = {
-	type: "object",
-	additionalProperties: false,
-	properties: {
-		ref: {
-			type: "string",
-			description: "OpenReview note/forum id (e.g. 'NvpVtGG6hk') or any openreview.net forum|pdf URL."
-		},
-		download: {
-			type: "boolean",
-			description: "Download the camera-ready PDF into <workspace>/papers/ (requires OpenReview credentials)."
-		}
-	},
-	required: ["ref"]
-};
+/** Does this ref look like an OpenReview note/forum id rather than a DOI,
+ *  OpenAlex id, arXiv id or title? openreview.net URLs always qualify; a bare
+ *  token qualifies only when it reads like a note id (short, mixed letters and
+ *  digits) and is none of the ids resolveWork already handles. */
+function openReviewRefKind(ref) {
+	const text = str(ref);
+	if (text === "") return null;
+	if (/openreview\.net/i.test(text)) return "url";
+	if (!/^[A-Za-z0-9_-]{6,24}$/u.test(text)) return null;
+	if (!/[A-Za-z]/u.test(text) || !/\d/u.test(text)) return null;
+	if (/^10\.\d{4,9}\//u.test(text) || /^W\d+$/iu.test(text)) return null;
+	if (parseArxivRef(text) !== null) return null;
+	return "id";
+}
 
-const OPENREVIEW_PAPER_OUTPUT = {
-	type: "object",
-	properties: {
-		status: { type: "string" },
-		id: { type: "string" },
-		title: { type: "string" },
-		authors: { type: "array", items: { type: "string" } },
-		venue: { oneOf: [{ type: "string" }, { type: "null" }] },
-		venue_id: { oneOf: [{ type: "string" }, { type: "null" }] },
-		year: { oneOf: [{ type: "integer" }, { type: "null" }] },
-		abstract: { oneOf: [{ type: "string" }, { type: "null" }] },
-		decision: { oneOf: [{ type: "string" }, { type: "null" }] },
-		ratings: { type: "array", items: { type: "string" } },
-		reply_count: { type: "integer" },
-		forum_url: { type: "string" },
-		pdf_url: { oneOf: [{ type: "string" }, { type: "null" }] },
-		path: { oneOf: [{ type: "string" }, { type: "null" }] },
-		bytes: { oneOf: [{ type: "integer" }, { type: "null" }] }
-	},
-	required: ["status", "id"]
-};
-
-async function executeOpenReviewPaper(ctx, args, exec) {
-	const id = openReviewId(args.ref);
+/** One OpenReview note as a paper_details view: title, authors, venue, abstract
+ *  excerpt, decision/ratings when the venue made them public, and the forum
+ *  link. Returns null when the id resolves to nothing, so the caller can fall
+ *  back to the OpenAlex chain instead of failing outright. */
+async function fetchOpenReviewNote(ref) {
+	const id = openReviewId(ref);
 	if (id === "") throw new Error("ref is required (an OpenReview note/forum id or URL)");
-	const notePayload = await openReviewJson(`/notes?id=${encodeURIComponent(id)}`);
+	let notePayload;
+	try {
+		notePayload = await openReviewJson(`/notes?id=${encodeURIComponent(id)}`);
+	} catch (error) {
+		// A 404 means "not an OpenReview note" — the caller falls back to the
+		// OpenAlex chain. Anything else (challenge, auth, transport) is worth
+		// surfacing as-is: the ref asked for OpenReview.
+		if (!/HTTP 404\b/u.test(String(error.message))) throw error;
+		return null;
+	}
 	const note = Array.isArray(notePayload?.notes) ? notePayload.notes[0] : undefined;
-	if (note === undefined) throw new Error(`no OpenReview note found for "${id}"`);
+	if (note === undefined) return null;
 	const title = str(openReviewValue(note, "title"));
 	const authors = openReviewValue(note, "authors");
 	const abstract = str(openReviewValue(note, "abstract"));
 	const pdfPath = str(openReviewValue(note, "pdf"));
 	const forumId = str(note.forum) === "" ? id : str(note.forum);
 	const record = {
-		status: "metadata",
 		id,
 		title,
 		authors: Array.isArray(authors) ? authors.map((author) => String(author)) : [],
@@ -3603,9 +3398,7 @@ async function executeOpenReviewPaper(ctx, args, exec) {
 		ratings: [],
 		reply_count: 0,
 		forum_url: `https://openreview.net/forum?id=${forumId}`,
-		pdf_url: pdfPath === "" ? null : `https://openreview.net${pdfPath.startsWith("/") ? "" : "/"}${pdfPath}`,
-		path: null,
-		bytes: null
+		pdf_url: pdfPath === "" ? null : `https://openreview.net${pdfPath.startsWith("/") ? "" : "/"}${pdfPath}`
 	};
 	// Replies carry the decision and ratings; a venue may keep them private, so a
 	// failure here must never fail the metadata read.
@@ -3618,44 +3411,7 @@ async function executeOpenReviewPaper(ctx, args, exec) {
 	} catch {
 		// Keep the metadata result; replies stay unknown.
 	}
-	if (args.download !== true) return record;
-	const response = await openReviewFetch(`/attachment?id=${encodeURIComponent(id)}&name=pdf`, { accept: "application/pdf" });
-	const buffer = Buffer.from(await response.arrayBuffer());
-	if (!response.ok || buffer.subarray(0, 4).toString("latin1") !== "%PDF") {
-		throw new Error(`${OPENREVIEW_CREDENTIAL_HINT} (HTTP ${String(response.status)})`);
-	}
-	const baseDir = await resolveBaseDir(ctx, exec);
-	const papersDir = path.join(baseDir, "papers");
-	const workLike = {
-		title,
-		publication_year: record.year,
-		authorships: record.authors.map((name) => ({ author: { display_name: name } }))
-	};
-	const target = path.join(papersDir, pdfFileName(workLike));
-	if (await fileExists(target)) {
-		return { ...record, status: "exists", path: target, bytes: buffer.length };
-	}
-	await mkdir(papersDir, { recursive: true });
-	await writeFile(target, buffer);
-	return { ...record, status: "downloaded", path: target, bytes: buffer.length };
-}
-
-function renderOpenReviewPaper(value) {
-	const lines = [];
-	lines.push(`${value.title === "" ? value.id : value.title} [${value.id}]`);
-	const meta = [value.venue, value.year === null ? null : String(value.year), value.decision === null ? null : `decision: ${value.decision}`]
-		.filter((part) => part !== null && part !== "")
-		.join(" · ");
-	if (meta !== "") lines.push(meta);
-	if (value.authors.length > 0) lines.push(`authors: ${value.authors.join(", ")}`);
-	if (value.ratings.length > 0) lines.push(`ratings: ${value.ratings.join(", ")} (${String(value.reply_count)} replies)`);
-	else if (value.reply_count > 0) lines.push(`${String(value.reply_count)} replies (no public ratings)`);
-	if (value.abstract !== null) lines.push("", value.abstract.slice(0, 1200) + (value.abstract.length > 1200 ? "…" : ""));
-	lines.push("", value.forum_url);
-	if (value.status === "downloaded" && value.path !== null) lines.push(`PDF saved: ${value.path} (${String(value.bytes)} bytes)`);
-	else if (value.status === "exists" && value.path !== null) lines.push(`PDF already on disk: ${value.path}`);
-	else if (value.status === "metadata") lines.push("PDF not downloaded (pass download:true; needs OpenReview credentials).");
-	return [{ type: "text", text: lines.join("\n") }];
+	return record;
 }
 
 /* ------------------------------------------------------------------ */
@@ -3670,11 +3426,11 @@ function renderOpenReviewPaper(value) {
  * web_search / research on literature questions. */
 const ACADEMIC_SEARCH_POLICY = [
 	"Academic papers have dedicated tools; web search is the fallback, not the default.",
-	"- Literature discovery (topic, author, venue, year, citation graph): call paper_search first. Do not use web_search, advanced_search or research to find papers: they return snippets without DOI, venue, or citation counts.",
-	"- One known work (abstract, references, citing works, retraction status): paper_details, with a DOI, arXiv id, OpenAlex W-id, or title.",
+	"- Literature discovery (topic, author, venue, year, citation graph): call paper_search first. It covers OpenAlex and OpenReview (ICLR / NeurIPS / ICML / TMLR submissions OpenAlex does not have yet — set source to \"openreview\" or \"both\"). Do not use web_search, advanced_search or research to find papers: they return snippets without DOI, venue, or citation counts.",
+	"- One known work (abstract, references, citing works, retraction status): paper_details, with a DOI, arXiv id, OpenAlex W-id, title, or an OpenReview note id / openreview.net URL.",
 	"- Resolving an author, venue, or institution to an OpenAlex id: entity_lookup.",
-	"- Getting the PDF: paper_download. BibTeX: paper_bibtex.",
-	"- OpenReview venues (ICLR / NeurIPS / ICML / TMLR): openreview_search covers submissions OpenAlex does not have yet; openreview_paper reads one and can save its PDF.",
+	"- Getting the PDF: paper_download.",
+	"- Citations and BibTeX come from the library, not from an id: file the paper into Zotero first (paper_download with save_to_zotero, or the Zotero MCP add_item), then cite it with mcp__openalex4zotero_stdio__cite.",
 	"- web_search stays for news, blogs, docs, and anything OpenAlex does not index.",
 ].join("\n");
 
@@ -3718,7 +3474,7 @@ function apply(ctx) {
 
 	ctx.tools.register({
 		name: "paper_search",
-		description: "Find academic papers by topic, author, venue, year, or citation links — use this INSTEAD of web_search for literature discovery: results carry DOI, arXiv id, venue, year, citation counts and OA-PDF availability, which web snippets lack. Minimal call: {search: \"topic\", sort: \"cited_by_count:desc\"}. Search OpenAlex works with native parameters. Pass filter (comma-separated key:value segments, validated against the OpenAlex properties registry — known keys include publication_year, open_access.is_oa, authorships.author.orcid, primary_location.source.id, cites:<W-id>), search (full-text), sort, group_by, select, per_page (1-100, default 25), page (page × per_page ≤ 10,000), include_pulled, corpus (core/expansion/all). Returns the total count plus trimmed records per work (id, doi, title, first authors, venue + type, year, citations, arXiv id, OA-pdf availability, retracted/pulled flags, biblio) and raw group_by output when requested.",
+		description: "Find academic papers by topic, author, venue, year, or citation links — use this INSTEAD of web_search for literature discovery: results carry DOI, arXiv id, venue, year, citation counts and OA-PDF availability, which web snippets lack. Minimal call: {search: \"topic\", sort: \"cited_by_count:desc\"}. Searches OpenAlex AND OpenReview (ICLR / NeurIPS / ICML / TMLR submissions and preprints OpenAlex lags on, often by months before a DOI exists): source \"both\" (default) queries both and merges the results — works found in both are deduped by DOI when both sides carry one, else by normalized title (OpenReview notes carry no DOI today) — while \"openalex\" and \"openreview\" restrict to one; each record is tagged with its origin, OpenReview hits keep their note/forum id, venue group and decision, and venue (e.g. \"ICLR.cc/2025/Conference\") scopes the OpenReview leg, ignored when it does not run. OpenAlex works with native parameters: pass filter (comma-separated key:value segments, validated against the OpenAlex properties registry — known keys include publication_year, open_access.is_oa, authorships.author.orcid, primary_location.source.id, cites:<W-id>), search (full-text), sort, group_by, select, per_page (1-100, default 25), page (page × per_page ≤ 10,000), include_pulled, corpus (core/expansion/all). Returns the total count plus trimmed records per work (id, doi, title, first authors, venue + type, year, citations, arXiv id, OA-pdf availability, retracted/pulled flags, biblio) and raw group_by output when requested.",
 		parameters: SEARCH_PARAMETERS,
 		output: { schema: SEARCH_OUTPUT, render: (_args, value) => renderPaperSearch(value) },
 		timeoutMs: 120_000,
@@ -3729,7 +3485,7 @@ function apply(ctx) {
 
 	ctx.tools.register({
 		name: "paper_details",
-		description: "Read one paper in depth — reach for this before web_fetch when the question is about a specific paper. Deep-dive one paper by ref: DOI (10.…), OpenAlex id (W…), arXiv id (arXiv: prefix / version optional), or paper title. Resolution order DOI → OpenAlex id → arXiv → title search → full-text fallback; an ambiguous title returns the candidate list instead of guessing. Returns full metadata, the reconstructed abstract, the first page of citing works, batch-resolved references (≤200), retraction/pull status, every PDF source with price, and related/parent/lineage version relations (annotated, never merged). To file it into Zotero: paper_download with save_to_zotero, or the bundled zotero MCP tools (mcp__openalex4zotero_stdio__*) with the returned doi or arXiv id.",
+		description: "Read one paper in depth — reach for this before web_fetch when the question is about a specific paper. Deep-dive one paper by ref: DOI (10.…), OpenAlex id (W…), arXiv id (arXiv: prefix / version optional), paper title, or an OpenReview note/forum id (or openreview.net URL) for ICLR / NeurIPS / ICML / TMLR submissions OpenAlex does not have yet. Resolution order DOI → OpenAlex id → arXiv → title search → full-text fallback; an ambiguous title returns the candidate list instead of guessing. OpenAlex results carry full metadata, the reconstructed abstract, the first page of citing works, batch-resolved references (≤200), retraction/pull status, every PDF source with price, and related/parent/lineage version relations (annotated, never merged); an OpenReview ref returns its title, authors, venue, abstract excerpt, decision/ratings when public, and forum link. To file it into Zotero: paper_download with save_to_zotero, or the bundled zotero MCP tools (mcp__openalex4zotero_stdio__*) with the returned doi or arXiv id.",
 		parameters: DETAILS_PARAMETERS,
 		output: { schema: DETAILS_OUTPUT, render: (args, value) => renderPaperDetails(args, value) },
 		timeoutMs: 120_000,
@@ -3759,39 +3515,6 @@ function apply(ctx) {
 		timeoutMs: 10_000,
 		async execute(args) {
 			return await executeZoteroPath(ctx, args);
-		}
-	});
-
-	ctx.tools.register({
-		name: "paper_bibtex",
-		description: "Export 1–50 works as BibTeX text (the deliverable; no files written). ids must be DOIs (10.…) or OpenAlex ids (W…); for arXiv papers use DOI 10.48550/arXiv.<id>. Entry types are chosen deterministically (conference → @inproceedings, book → @book, arXiv preprint/repository → @misc with eprint, journal/article → @article, else @misc); each entry is enriched from Crossref (publisher, location, ISBN, conference note) when possible, with an explicit comment line when enrichment is unavailable. Import into Zotero via the bundled zotero MCP tools (mcp__openalex4zotero_stdio__*) if needed.",
-		parameters: BIBTEX_PARAMETERS,
-		output: { schema: BIBTEX_OUTPUT, render: (_args, value) => renderPaperBibtex(value) },
-		timeoutMs: 300_000,
-		async execute(args) {
-			return await executePaperBibtex(ctx, args);
-		}
-	});
-
-	ctx.tools.register({
-		name: "openreview_search",
-		description: "Search OpenReview (ICLR / NeurIPS / ICML / TMLR submissions and preprints) by keyword or title prefix — the venue OpenAlex lags on, often by months before a DOI exists. Returns note ids, venue, year, authors, an abstract excerpt and forum links; results are re-ranked locally because the API's own ordering is unreliable. Pass venue (e.g. 'ICLR.cc/2025/Conference') to scope it. For one paper's details, decision, ratings or PDF use openreview_paper.",
-		parameters: OPENREVIEW_PARAMETERS,
-		output: { schema: OPENREVIEW_OUTPUT, render: (_args, value) => renderOpenReviewSearch(value) },
-		timeoutMs: 120_000,
-		async execute(args) {
-			return await executeOpenReviewSearch(args);
-		}
-	});
-
-	ctx.tools.register({
-		name: "openreview_paper",
-		description: "Read one OpenReview submission by note/forum id or URL: title, authors, venue, year, abstract, decision, review ratings and links. With download:true it saves the camera-ready PDF into <workspace>/papers/ — that path needs OpenReview credentials (OPENREVIEW_TOKEN, or ~/.dsh/openreview.json holding {\"token\":\"...\"} or user+password), because anonymous requests are challenge-gated.",
-		parameters: OPENREVIEW_PAPER_PARAMETERS,
-		output: { schema: OPENREVIEW_PAPER_OUTPUT, render: (_args, value) => renderOpenReviewPaper(value) },
-		timeoutMs: 120_000,
-		async execute(args, exec) {
-			return await executeOpenReviewPaper(ctx, args, exec);
 		}
 	});
 

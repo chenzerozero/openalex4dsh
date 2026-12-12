@@ -139052,52 +139052,6 @@ var Library = class {
     this.fieldsCache.set(itemType, fields);
     return fields;
   }
-  /** 导出为 bibtex / biblatex / ris / csljson 文本。 */
-  async export(library, keys, format) {
-    const prefix = libraryPrefix(library);
-    const parts = [];
-    const csl = [];
-    for (let index = 0; index < keys.length; index += 50) {
-      const batch = keys.slice(index, index + 50);
-      const response = await this.client.get(`${prefix}/items?itemKey=${batch.map(enc).join(",")}&format=${format}`);
-      if (format === "csljson") {
-        const parsed = JSON.parse(response.text);
-        csl.push(...Array.isArray(parsed) ? parsed : parsed.items ?? []);
-      } else parts.push(stripLocalPaths(response.text).trim());
-    }
-    return format === "csljson" ? JSON.stringify(csl, null, 2) : parts.filter(Boolean).join("\n\n") + "\n";
-  }
-  /** 按 CSL 样式生成正文引用与参考文献条目（HTML 转纯文本）。 */
-  async cite(library, keys, style, locale) {
-    const prefix = libraryPrefix(library);
-    const params = new URLSearchParams({ include: "citation,bib", style });
-    if (locale) params.set("locale", locale);
-    const entries = [];
-    for (let index = 0; index < keys.length; index += 50) {
-      const batch = keys.slice(index, index + 50);
-      const { data } = await this.client.getJson(
-        `${prefix}/items?itemKey=${batch.map(enc).join(",")}&${params}`
-      );
-      const byKey = new Map(data.map((entry) => [entry.key, entry]));
-      for (const key of batch) {
-        const entry = byKey.get(key);
-        if (!entry) throw new ZoteroError("not_found", `No item with key ${key}.`);
-        entries.push({ key, citation: htmlToText(entry.citation ?? ""), bib: htmlToText(entry.bib ?? "") });
-      }
-    }
-    return entries;
-  }
-  /** 顶层条目所在库内全部集合（含子集合）的条目 key。 */
-  async collectionItemKeys(library, collection, recursive2) {
-    const prefix = libraryPrefix(library);
-    const collections = recursive2 ? await this.collectionTree(library, collection) : [collection];
-    const keys = /* @__PURE__ */ new Set();
-    for (const key of collections) {
-      const response = await this.client.get(`${prefix}/collections/${enc(key)}/items/top?format=keys`);
-      for (const line of response.text.split("\n")) if (line.trim()) keys.add(line.trim());
-    }
-    return [...keys];
-  }
   invalidate(library) {
     if (library) {
       this.collectionsCache.delete(library);
@@ -139108,9 +139062,6 @@ var Library = class {
     }
   }
 };
-function stripLocalPaths(text) {
-  return text.replace(/^[ \t]*file[ \t]*=[ \t]*\{.*\},?[ \t]*\r?\n/gim, "").replace(/^L1  - .*\r?\n/gm, "");
-}
 function attachmentInfo(raw) {
   const contentType = String(raw.data.contentType ?? "");
   return {
@@ -139760,31 +139711,6 @@ var ZoteroSession = class {
     this.emit({ kind: "library", library });
     return { key, created: true };
   }
-  /** 导出 .bib 到工作区文件，返回条目数与引用键。 */
-  async exportBib(library, input2) {
-    await this.ready();
-    let keys = input2.keys ?? [];
-    let label = `${keys.length} item(s)`;
-    if (input2.collection) {
-      const node2 = await this.library.resolveCollection(library, input2.collection);
-      keys = [.../* @__PURE__ */ new Set([...keys, ...await this.library.collectionItemKeys(library, node2.key, input2.recursive ?? true)])];
-      label = `collection "${node2.name}"`;
-    }
-    if (!keys.length) throw new ZoteroError("invalid_input", "Nothing to export: give keys or a collection.");
-    const raws = await this.library.itemsByKey(library, keys);
-    const exportable = raws.filter((raw) => !["attachment", "note", "annotation"].includes(raw.data.itemType)).map((raw) => raw.key);
-    if (!exportable.length) throw new ZoteroError("invalid_input", "None of the items can be cited (only notes or attachments).");
-    const text = await this.library.export(library, exportable, input2.format ?? "bibtex");
-    if (![".bib", ".bibtex"].includes(extname(input2.path).toLowerCase()))
-      throw new ZoteroError("invalid_input", "The export path must end in .bib.");
-    const path = await this.workspacePath(input2.path, { mustExist: false });
-    await mkdir2(dirname4(path), { recursive: true });
-    const previous = await readFile5(path, "utf8").catch(() => null);
-    await writeFile2(path, text);
-    const citeKeys = [...text.matchAll(/^@\w+\{([^,\s]+),/gm)].map((match) => match[1]);
-    const root = await realpath(this.workspaceRoot).catch(() => this.workspaceRoot);
-    return { path: relative(root, path) || basename2(path), count: citeKeys.length, citeKeys, label, replaced: previous !== null, skipped: keys.length - exportable.length };
-  }
   /** 工作区内的路径（拒绝跳出工作区，包括经由符号链接）。 */
   async workspacePath(path, { mustExist }) {
     const target = isAbsolute(path) ? resolve2(path) : resolve2(this.workspaceRoot, path);
@@ -140122,35 +140048,6 @@ ${parts.join("\n")}${footer}${scanned}`,
     }
   );
   register(
-    "cite",
-    {
-      description: 'Format citations for items: BibTeX or BibLaTeX entries, CSL-JSON, RIS, or formatted text in a citation style (in-text citation plus bibliography entry, e.g. style "apa", "chicago-author-date", "ieee", "nature"). To keep a .bib file in the workspace, use export_bib instead.',
-      input: {
-        keys: external_exports.array(keyParam).min(1).max(200),
-        format: external_exports.enum(["bibtex", "biblatex", "csljson", "ris", "text"]).optional().describe("Default bibtex."),
-        style: external_exports.string().optional().describe('CSL style id for format "text" (default "apa").'),
-        locale: external_exports.string().optional().describe('For format "text", e.g. "en-US", "zh-CN".'),
-        library: libraryParam
-      },
-      readOnly: true
-    },
-    async (input2) => {
-      await session2.ready();
-      const library = lib(input2);
-      const format = input2.format ?? "bibtex";
-      if (format === "text") {
-        const entries = await session2.library.cite(library, input2.keys, input2.style ?? "apa", input2.locale);
-        return {
-          text: entries.map((entry) => `[${entry.key}] in-text: ${entry.citation}
-${entry.bib}`).join("\n\n"),
-          structured: { library, entries }
-        };
-      }
-      const text = await session2.library.export(library, input2.keys, format);
-      return { text, structured: { library, format } };
-    }
-  );
-  register(
     "open_item",
     {
       description: "Show an item in the Zotero side panel: its PDF in the reader (optionally at a physical page, or at the page of a quote), or its details. Use it to point the user at evidence.",
@@ -140342,30 +140239,6 @@ ${entry.bib}`).join("\n\n"),
       const result = await session2.createCollection(library, input2.name, input2.parent);
       return {
         text: result.created ? `Created collection "${input2.name}" [${result.key}].` : `Collection "${input2.name}" already exists [${result.key}].`,
-        structured: { library, ...result }
-      };
-    }
-  );
-  register(
-    "export_bib",
-    {
-      description: "Write a BibTeX (or BibLaTeX) file into the workspace from a collection (with subcollections) and/or item keys, and return the citation keys to use with \\cite. Run it again to refresh the file after the library changes. Only writes the .bib file; does not change Zotero.",
-      input: {
-        path: external_exports.string().optional().describe("Workspace-relative .bib path (default references.bib)."),
-        collection: external_exports.string().optional().describe("Collection key or name."),
-        recursive: external_exports.boolean().optional().describe("Include subcollections (default true)."),
-        keys: external_exports.array(keyParam).optional(),
-        format: external_exports.enum(["bibtex", "biblatex"]).optional(),
-        library: libraryParam
-      }
-    },
-    async (input2) => {
-      const library = lib(input2);
-      const result = await session2.exportBib(library, { ...input2, path: input2.path ?? "references.bib" });
-      const keys = result.citeKeys.length > 60 ? `${result.citeKeys.slice(0, 60).join(", ")}, \u2026` : result.citeKeys.join(", ");
-      return {
-        text: `${result.replaced ? "Updated" : "Wrote"} ${result.path} with ${result.count} entr${result.count === 1 ? "y" : "ies"} from ${result.label}.${result.skipped ? ` Skipped ${result.skipped} note(s) or attachment(s).` : ""}
-Citation keys: ${keys}`,
         structured: { library, ...result }
       };
     }

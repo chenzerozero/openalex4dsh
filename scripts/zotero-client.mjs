@@ -177,7 +177,7 @@ export function createZoteroClient({ fetchImpl, apiKeyFile } = {}) {
     return results;
   }
 
-  return { API_BASE, probe, detectWrites, savedKeyFor, writeKey, authorize, getItem, getChildren, getItemsByKeys };
+  return { API_BASE, request, probe, detectWrites, savedKeyFor, writeKey, authorize, getItem, getChildren, getItemsByKeys };
 }
 
 export { WRITE_KEY_FILE, API_BASE };

@@ -8,29 +8,30 @@
 
 A [DeepSeek Harness](https://github.com/deepseek-ai) plugin that closes the loop
 **search → download → file into Zotero → read and highlight** for an agent: OpenAlex and
-OpenReview discovery, PDF download, a Zotero sidebar reader, BibTeX, entity resolution,
-and session highlights you can save back to Zotero.
+OpenReview discovery, PDF download, a Zotero sidebar reader, library-only citations,
+entity resolution, and session highlights you can save back to Zotero.
 
 ## Tools
 
 | Tool | Does |
 | --- | --- |
-| `paper_search` | Find works on OpenAlex: DOI, arXiv, venue, year, citations, OA-PDF. |
-| `paper_details` | One work in depth: abstract, references, citations, retraction status. |
+| `paper_search` | Find works on OpenAlex and OpenReview (ICLR/NeurIPS/ICML/TMLR): DOI, arXiv, venue, year, citations, OA-PDF. |
+| `paper_details` | One work in depth: abstract, references, citations, retraction status; also resolves OpenReview note ids/URLs. |
 | `paper_download` | Save the PDF to `<workspace>/papers/`; `save_to_zotero: true` also files it. |
-| `openreview_search` | Search ICLR/NeurIPS/ICML/TMLR submissions, optionally scoped to a venue. |
-| `openreview_paper` | One submission: decision, ratings, links; `download: true` saves the PDF. |
-| `paper_bibtex` | BibTeX for 1–50 DOIs or OpenAlex ids, optional Crossref enrichment. |
 | `entity_lookup` | Resolve authors, venues, publishers, institutions. |
 | `zotero_import_path` | Convert a path into one the Zotero host can read (WSL → UNC). |
 
-The bundled Zotero MCP server exposes 16 tools under `mcp__openalex4zotero_stdio__*`:
+Citations and BibTeX are library-only: file a paper into Zotero first (`paper_download`
+with `save_to_zotero`, or the MCP `add_item`), then cite it with the bundled `cite` tool.
+
+The bundled Zotero MCP server exposes 15 tools under `mcp__openalex4zotero_stdio__*`:
 the ZCode server's read/write tools plus `trash_item` (move an item to the Zotero
-trash — a soft, recoverable delete) and the merged panel tools the bridge owns
-(`open_item` incl. list mode, `highlight` with actions add/save/clear).
-`panel_launch_zotero`, `panel_refresh` and `authorize_writes` stay panel-callable
-but hidden from the agent's tool list; everything else runs through the vendored
-server.
+trash — a soft, recoverable delete), the bridge-native `cite` (BibTeX/BibLaTeX/CSL-JSON/RIS
+or styled citations from your library, optionally writing a `.bib` file), and the merged
+panel tools the bridge owns (`open_item` incl. list mode, `highlight` with actions
+add/save/clear). `panel_launch_zotero`, `panel_refresh` and `authorize_writes` stay
+panel-callable but hidden from the agent's tool list; everything else runs through the
+vendored server.
 
 ## Zotero panel
 

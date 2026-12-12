@@ -19,6 +19,7 @@
 // "ui:"-prefixed ids so they never collide with DSH's own request ids.
 
 import { LOCAL_TOOLS, executeLocalTool } from "./local-tools.mjs";
+import { CITE_TOOLS, CITE_TOOL_NAMES, executeCiteTool } from "./cite-tool.mjs";
 import { PANEL_NAV_TOOLS, PANEL_NAV_TOOL_NAMES, executePanelNavTool } from "./panel-nav.mjs";
 import { PANEL_APP_TOOLS, PANEL_APP_TOOL_NAMES, executePanelAppTool } from "./panel-app.mjs";
 import { ANNOTATION_TOOLS, ANNOTATION_TOOL_NAMES, executeAnnotationTool } from "./annotations.mjs";
@@ -39,11 +40,14 @@ const VIEW_TOOLS = new Set(["open_item", "trash_item", "highlight"]);
 const HIDDEN_FROM_AGENT_LIST = new Set(["panel_launch_zotero", "panel_refresh", "authorize_writes"]);
 
 // server.mjs still registers show_items, but the bridge folded it into
-// open_item (keys/itemKeys list mode); its definition must not reappear in
-// the merged list.
-const RETIRED_SERVER_TOOLS = new Set(["show_items"]);
+// open_item (keys/itemKeys list mode); citations moved into
+// scripts/cite-tool.mjs (the local `cite` tool shadows any server
+// definition). export_bib's server registration was removed with that
+// extraction — both names are struck here so a re-vendor cannot resurrect
+// them in the merged list.
+const RETIRED_SERVER_TOOLS = new Set(["show_items", "export_bib"]);
 
-const ALL_LOCAL_TOOLS = [...LOCAL_TOOLS, ...PANEL_NAV_TOOLS, ...PANEL_APP_TOOLS, ...ANNOTATION_TOOLS];
+const ALL_LOCAL_TOOLS = [...LOCAL_TOOLS, ...CITE_TOOLS, ...PANEL_NAV_TOOLS, ...PANEL_APP_TOOLS, ...ANNOTATION_TOOLS];
 const ALL_LOCAL_TOOL_NAMES = new Set(ALL_LOCAL_TOOLS.map((tool) => tool.name));
 
 const log = (line) => process.stderr.write(`[zotero-bridge] ${line}\n`);
@@ -117,6 +121,7 @@ export function createMcpEndpoint({ sendToServer, emitEvent }) {
   /** Run one locally implemented tool with its dependencies. */
   function runLocalTool(name, args) {
     if (ANNOTATION_TOOL_NAMES.has(name)) return executeAnnotationTool(name, args);
+    if (CITE_TOOL_NAMES.has(name)) return executeCiteTool(name, args);
     const context = { client, request };
     if (PANEL_NAV_TOOL_NAMES.has(name)) return executePanelNavTool(name, args, context);
     if (PANEL_APP_TOOL_NAMES.has(name)) return executePanelAppTool(name, args, context);

@@ -22,7 +22,7 @@ window.__ModuleLoader__.load({
 
     const zh = {
       title: 'OpenAlex API key',
-      description: 'OpenAlex4DSH：论文检索 / 单篇深查 / PDF 下载（可入库 Zotero）/ BibTeX 导出 / 实体查询。Zotero 写入全部经由插件捆绑的 MCP 服务器（openalex4zotero_stdio）。',
+      description: 'OpenAlex4DSH：论文检索（OpenAlex + OpenReview）/ 单篇深查 / PDF 下载（可入库 Zotero）/ 实体查询；引用仅从 Zotero 文献库生成。Zotero 写入全部经由插件捆绑的 MCP 服务器（openalex4zotero_stdio）。',
       keyLabel: 'OpenAlex API key',
       keyHint: '保存在本部署的凭证存储里，不写入配置文件；框内灰字为当前密钥掩码。输入新 key 按回车即可覆盖保存，下一次检索立即生效。',
       keySet: '已配置',
@@ -58,7 +58,7 @@ window.__ModuleLoader__.load({
     };
     const en = {
       title: 'OpenAlex API key',
-      description: 'OpenAlex4DSH: paper search / single-work deep dive / PDF download (with Zotero filing) / BibTeX export / entity lookup. All Zotero writes go through the MCP server bundled with this plugin (openalex4zotero_stdio).',
+      description: 'OpenAlex4DSH: paper search (OpenAlex + OpenReview) / single-work deep dive / PDF download (with Zotero filing) / entity lookup; citations come from your Zotero library only. All Zotero writes go through the MCP server bundled with this plugin (openalex4zotero_stdio).',
       keyLabel: 'OpenAlex API key',
       keyHint: 'Stored in this deployment’s credential store, never in configuration files. The grey text is the masked current key; type a new key and press Enter to overwrite it — it takes effect on the next search.',
       keySet: 'Configured',
