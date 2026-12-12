@@ -1,7 +1,7 @@
 import path from "node:path";
 import os from "node:os";
 import { access, copyFile, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -2484,16 +2484,16 @@ function zoteroOpenInShell(url) {
 
 /** Panel tool-call allowlist. Phase 2 (2026-12-11): write tools unlocked —
  *  the panel may now drive the full read/write loop (add_item, attach_pdf,
- *  update_item, add_note, create_collection, save_highlights,
- *  clear_highlights, highlight, export_bib, authorize_writes,
+ *  update_item, add_note, create_collection,
+ *  highlight, authorize_writes,
  *  panel_launch_zotero). The gate remains as a safety net for unknown tools. */
 const ZOTERO_PANEL_TOOL_ALLOWLIST = new Set([
 	"list_collections", "search_library", "get_item", "search_annotations",
-	"read_fulltext", "find_in_pdf", "cite", "open_item", "show_items",
+	"read_fulltext", "find_in_pdf", "cite", "open_item",
 	"panel_refresh",
 	// --- phase 2: write tools ---
 	"add_item", "attach_pdf", "update_item", "add_note", "create_collection",
-	"save_highlights", "clear_highlights", "highlight", "export_bib",
+	"highlight", "export_bib",
 	"authorize_writes", "panel_launch_zotero",
 ]);
 
@@ -2639,13 +2639,8 @@ function createZoteroBridgeClient() {
 	};
 }
 
-/* The panel data plane's bridge client, shared with tools that must reach the
- * SAME server.mjs instance (zotero_retype_item). Null until the routes mount. */
-let zoteroBridgeRuntime = null;
-
 function registerZoteroPanelHttp(host, targetCtx) {
 	const bridge = createZoteroBridgeClient();
-	zoteroBridgeRuntime = bridge;
 	let panelCache = null;
 
 	const readPanelHtml = () => {
@@ -2785,6 +2780,412 @@ function registerZoteroPanelHttp(host, targetCtx) {
 
 	// Stop the bridge event stream when this plugin is disposed.
 	targetCtx.effect(() => () => bridge.stop());
+}
+
+/* ------------------------------------------------------------------ */
+/* Self-update control (marketplace-style check / run, one slot)       */
+/*                                                                     */
+/* Routes: GET  /api/openalex4dsh/update/check                         */
+/*         POST /api/openalex4dsh/update/run                           */
+/*                                                                     */
+/* Version authority: the npm registry `latest` dist-tag of            */
+/* openalex4dsh decides hasUpdate for BOTH install modes (mirrors the  */
+/* dsh-plugin marketplace resolution); the git remote is a secondary   */
+/* hint only, fetched when npm is unreachable or behind the local      */
+/* version. The install mode selects the ACTION: a link/symlink dev    */
+/* install updates via `git pull --ff-only` (refused on a dirty tree), */
+/* a real npm install runs `pnpm add openalex4dsh@latest` in the       */
+/* profile dir and re-reads the installed version. Success arms the    */
+/* pendingRestart latch: the running DSH still holds the old code      */
+/* until reload/restart. Detection never throws to the caller; every   */
+/* failure path returns a structured payload.                          */
+/* ------------------------------------------------------------------ */
+
+const UPDATE_API_ROOT = "/api/openalex4dsh/update";
+const UPDATE_NPM_PACKAGE = "openalex4dsh";
+const UPDATE_NPM_LATEST_URL = `https://registry.npmjs.org/${UPDATE_NPM_PACKAGE}/latest`;
+const UPDATE_NPM_TIMEOUT_MS = 10_000;
+const UPDATE_GIT_TIMEOUT_MS = 20_000;
+const UPDATE_GIT_PULL_TIMEOUT_MS = 120_000;
+const UPDATE_PNPM_TIMEOUT_MS = 300_000;
+
+/** Package root, always derived from import.meta.url (no absolute paths). */
+const PLUGIN_ROOT = path.dirname(fileURLToPath(import.meta.url));
+
+/** Run one command and capture stdout/stderr/code. Never throws: launch,
+ * spawn and timeout failures resolve with launchError/code=null so every
+ * caller can return a structured result. Static argv only — nothing is
+ * interpolated into a shell string (shell stays off except for pnpm on
+ * Windows, where .cmd shims need cmd.exe and the argv is constant). */
+function captureCommand(command, args, { cwd, timeoutMs, shell = false } = {}) {
+	return new Promise((resolve) => {
+		let child;
+		try {
+			child = spawn(command, args, { cwd, timeout: timeoutMs, windowsHide: true, shell });
+		} catch (error) {
+			resolve({ code: null, stdout: "", stderr: String(error?.message ?? error), launchError: true });
+			return;
+		}
+		let stdout = "";
+		let stderr = "";
+		child.stdout?.on("data", (chunk) => { stdout += chunk; });
+		child.stderr?.on("data", (chunk) => { stderr += chunk; });
+		child.on("error", (error) => resolve({ code: null, stdout, stderr: String(error?.message ?? error), launchError: true }));
+		child.on("close", (code, signal) => resolve({
+			code,
+			stdout,
+			stderr: signal ? `${stderr} (terminated by ${signal}, likely timeout)` : stderr,
+		}));
+	});
+}
+
+/** Numeric semver core compare: <0 when a<b, 0 equal, >0 when a>b. Builds
+ * and suffixes (prerelease tags) are ignored — registry publishes here are
+ * plain x.y.z. */
+function parseSemver(value) {
+	const match = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/.exec(String(value ?? "").trim());
+	return match ? [Number(match[1]), Number(match[2] ?? 0), Number(match[3] ?? 0)] : [0, 0, 0];
+}
+
+function compareVersions(a, b) {
+	const pa = parseSemver(a);
+	const pb = parseSemver(b);
+	for (let i = 0; i < pa.length; i += 1) {
+		if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+	}
+	return 0;
+}
+
+async function readPluginVersion() {
+	try {
+		const raw = await readFile(path.join(PLUGIN_ROOT, "package.json"), "utf8");
+		return str(JSON.parse(raw).version) || null;
+	} catch {
+		return null;
+	}
+}
+
+/** npm registry `latest` dist-tag; {version: null, error} on any failure. */
+async function fetchNpmLatestVersion() {
+	try {
+		const response = await fetch(UPDATE_NPM_LATEST_URL, {
+			headers: { accept: "application/json" },
+			signal: AbortSignal.timeout(UPDATE_NPM_TIMEOUT_MS),
+		});
+		if (!response.ok) return { version: null, error: `npm-registry-http-${response.status}` };
+		const doc = await response.json();
+		const version = str(doc?.version);
+		return version === "" ? { version: null, error: "npm-registry-empty-version" } : { version };
+	} catch (error) {
+		return { version: null, error: `npm-registry-unreachable: ${String(error?.message ?? error)}` };
+	}
+}
+
+/** Secondary hint only: version from package.json on the remote default
+ * ref. Fetches quietly first; falls back to already-fetched refs when the
+ * network or auth fails, so an offline hint never sinks the check. */
+async function gitRemoteLatestVersion() {
+	const inside = await captureCommand("git", ["rev-parse", "--is-inside-work-tree"], { cwd: PLUGIN_ROOT, timeoutMs: 5_000 });
+	if (inside.code !== 0 || inside.stdout.trim() !== "true") return { version: null, error: "not-a-git-worktree" };
+	const remotes = await captureCommand("git", ["remote"], { cwd: PLUGIN_ROOT, timeoutMs: 5_000 });
+	const names = remotes.stdout.split("\n").map((line) => line.trim()).filter((line) => line !== "");
+	if (names.length === 0) return { version: null, error: "no-git-remote" };
+	const remote = names.includes("origin") ? "origin" : names[0];
+	await captureCommand("git", ["fetch", "--quiet", remote], { cwd: PLUGIN_ROOT, timeoutMs: UPDATE_GIT_TIMEOUT_MS });
+	for (const ref of [`${remote}/HEAD`, `${remote}/main`, `${remote}/master`]) {
+		const show = await captureCommand("git", ["show", `${ref}:package.json`], { cwd: PLUGIN_ROOT, timeoutMs: 10_000 });
+		if (show.code !== 0) continue;
+		try {
+			const version = str(JSON.parse(show.stdout).version);
+			if (version !== "") return { version };
+		} catch { /* malformed ref payload; try the next ref */ }
+	}
+	return { version: null, error: `remote-${remote}-package-json-unreadable` };
+}
+
+/** "link" when this tree is a dev/source checkout, "npm" for a real
+ * node_modules install. A `.git` directory next to the package is the
+ * decisive signal (published tarballs ship no .git, and real installs have
+ * none either); a differing realpath is a secondary signal for links whose
+ * carrier directory itself is a symlink/junction. A git subprocess probe is
+ * deliberately NOT used: on Windows, node_modules entries can be symlinks/
+ * junctions with case-varying drive letters, so realpath alone misreads a
+ * real npm install as a link. Resolved once, then cached. */
+let installModePromise = null;
+function detectInstallMode() {
+	if (installModePromise === null) installModePromise = (async () => {
+		if (existsSync(path.join(PLUGIN_ROOT, ".git"))) return "link";
+		try {
+			if (realpathSync(PLUGIN_ROOT) !== PLUGIN_ROOT) return "link";
+		} catch { /* realpath failure: fall back to npm */ }
+		return "npm";
+	})();
+	return installModePromise;
+}
+
+/** Profile root (where `pnpm add` runs): walk up from the package dir to
+ * the parent of its outermost `node_modules` segment. `node_modules`
+ * directories living under a `.pnpm/` store path (pnpm's virtual store
+ * layout) are skipped so the command runs from the profile root, not from
+ * inside the store. Null when the layout differs. */
+function hasPnpmStoreAncestor(dir) {
+	let cur = dir;
+	for (let depth = 0; depth < 10 && cur !== path.dirname(cur); depth += 1) {
+		if (path.basename(cur) === ".pnpm") return true;
+		cur = path.dirname(cur);
+	}
+	return false;
+}
+
+function findProfileDir() {
+	let dir = path.dirname(PLUGIN_ROOT);
+	for (let depth = 0; depth < 8 && dir !== path.dirname(dir); depth += 1) {
+		if (path.basename(dir) === "node_modules" && !hasPnpmStoreAncestor(dir)) {
+			return path.dirname(dir);
+		}
+		dir = path.dirname(dir);
+	}
+	return null;
+}
+
+/** Single task slot, mirroring the marketplace states: idle / checking /
+ * ready / updating / done / error / blocked, plus the pendingRestart latch
+ * the UI polls. */
+const updateTask = {
+	phase: "idle",
+	pendingRestart: false,
+	check: null,
+	run: null,
+};
+
+function updateTaskStatus() {
+	return { phase: updateTask.phase, pendingRestart: updateTask.pendingRestart };
+}
+
+function excerptText(value, limit = 400) {
+	const text = String(value ?? "").trim();
+	return text.length <= limit ? text : `${text.slice(0, limit)}…`;
+}
+
+/** Build the structured detection object. Never throws. */
+async function probeUpdate() {
+	const check = {
+		ok: true,
+		error: null,
+		mode: "npm",
+		current: await readPluginVersion(),
+		latest: null,
+		npmLatest: null,
+		gitLatest: null,
+		gitError: null,
+		hasUpdate: false,
+		aheadOfRegistry: false,
+		checkedAt: Date.now(),
+	};
+	check.mode = await detectInstallMode();
+
+	const npm = await fetchNpmLatestVersion();
+	check.npmLatest = npm.version;
+	if (npm.version !== null) {
+		// Authority for hasUpdate in both modes.
+		check.latest = npm.version;
+		check.hasUpdate = check.current !== null && compareVersions(check.latest, check.current) > 0;
+		check.aheadOfRegistry = check.current !== null && compareVersions(check.current, check.latest) > 0;
+	}
+
+	// Secondary git hint: report the remote version when npm is unreachable
+	// or behind the local version. It never drives hasUpdate.
+	if (npm.version === null || check.aheadOfRegistry) {
+		const git = await gitRemoteLatestVersion();
+		check.gitLatest = git.version;
+		if (git.version === null) check.gitError = git.error ?? null;
+	}
+
+	if (check.current === null) {
+		check.ok = false;
+		check.error = "local-package-json-unreadable";
+	} else if (npm.version === null && check.gitLatest === null) {
+		check.ok = false;
+		check.error = `registry unreachable (${npm.error ?? "unknown"}); hasUpdate unknown`;
+	}
+	return check;
+}
+
+let updateCheckInFlight = null;
+
+/** Single-slot dedup: concurrent GETs share one probe; phase mirrors the
+ * marketplace vocabulary for the polling UI. While an update is in flight
+ * ("updating"), checks are answer-only: they never write the phase, so a
+ * poll landing mid-update cannot clobber the state the POST /run 409-guard
+ * relies on, and a probe already in flight only advances the phase when it
+ * is still the one that set it. */
+function runUpdateCheck() {
+	if (updateTask.phase === "updating") {
+		return Promise.resolve({
+			...(updateTask.check ?? {}),
+			ok: false,
+			error: "update-in-progress",
+			busy: true,
+		});
+	}
+	if (updateCheckInFlight !== null) return updateCheckInFlight;
+	updateTask.phase = "checking";
+	updateCheckInFlight = probeUpdate()
+		.then((check) => {
+			updateTask.check = check;
+			if (updateTask.phase === "checking") updateTask.phase = check.ok ? "ready" : "error";
+			return check;
+		})
+		.catch((error) => {
+			// probeUpdate swallows its own failures; keep a structured
+			// payload anyway if something still escapes.
+			const check = { ok: false, error: String(error?.message ?? error), mode: "npm", hasUpdate: false };
+			updateTask.check = check;
+			if (updateTask.phase === "checking") updateTask.phase = "error";
+			return check;
+		})
+		.finally(() => { updateCheckInFlight = null; });
+	return updateCheckInFlight;
+}
+
+/** link/symlink install: refuse on a dirty tree, then `git pull --ff-only`. */
+async function updateViaGitPull() {
+	const before = await readPluginVersion();
+	const status = await captureCommand("git", ["status", "--porcelain"], { cwd: PLUGIN_ROOT, timeoutMs: 15_000 });
+	if (status.code !== 0) {
+		return { ok: false, before, after: before, message: `git status failed: ${excerptText(status.stderr || status.stdout)}` };
+	}
+	if (status.stdout.trim() !== "") {
+		return {
+			ok: false,
+			blocked: "dirty",
+			before,
+			after: before,
+			message: `working tree not clean — commit or stash first (${excerptText(status.stdout.trim().split("\n").slice(0, 5).join("; "))})`,
+		};
+	}
+	const pull = await captureCommand("git", ["pull", "--ff-only"], { cwd: PLUGIN_ROOT, timeoutMs: UPDATE_GIT_PULL_TIMEOUT_MS });
+	const after = await readPluginVersion();
+	if (pull.code !== 0) {
+		return {
+			ok: false,
+			before,
+			after,
+			message: `git pull --ff-only failed: ${excerptText(pull.stderr || pull.stdout)}`,
+		};
+	}
+	return {
+		ok: true,
+		before,
+		after,
+		pendingRestart: true,
+		message: excerptText(pull.stdout || pull.stderr) || "pulled",
+	};
+}
+
+/** Real npm install: `pnpm add openalex4dsh@latest` in the profile dir,
+ * then re-read the installed version — the exit code alone is not trusted.
+ * The pnpm 24h minimumReleaseAge cooldown is a distinct blocked state. */
+async function updateViaPnpm() {
+	const before = await readPluginVersion();
+	const profileDir = findProfileDir();
+	if (profileDir === null) {
+		return { ok: false, before, after: before, message: "profile directory not found above the package dir" };
+	}
+	const win = process.platform === "win32";
+	const result = await captureCommand(win ? "pnpm.cmd" : "pnpm", ["add", `${UPDATE_NPM_PACKAGE}@latest`], {
+		cwd: profileDir,
+		timeoutMs: UPDATE_PNPM_TIMEOUT_MS,
+		shell: win,
+	});
+	const output = `${result.stdout}\n${result.stderr}`;
+	if (/minimum[ -]?release[ -]?age/i.test(output)) {
+		return {
+			ok: false,
+			blocked: "cooldown",
+			before,
+			after: before,
+			message: "pnpm minimumReleaseAge cooldown: this version is younger than 24h; retry after the cooldown window",
+		};
+	}
+	if (result.launchError || result.code !== 0) {
+		return { ok: false, before, after: before, message: `pnpm add failed: ${excerptText(output)}` };
+	}
+	const after = await readPluginVersion();
+	if (after === null) {
+		return { ok: false, before, after, message: "cannot re-read installed version" };
+	}
+	if (after === before) {
+		return { ok: false, before, after, message: `installed version still ${before}` };
+	}
+	return { ok: true, before, after, pendingRestart: true, message: `installed ${after}` };
+}
+
+function registerSelfUpdateHttp(host, targetCtx) {
+	// GET /update/check — detection object + simple task status for polling.
+	targetCtx.effect(() => host.register({
+		kind: "exact",
+		path: `${UPDATE_API_ROOT}/check`,
+		handler: async (req, res) => {
+			if (req.method !== "GET" && req.method !== "HEAD") {
+				return zoteroPanelSendJson(res, 405, { ok: false, error: "method-not-allowed" });
+			}
+			const check = await runUpdateCheck();
+			if (req.method === "HEAD") {
+				// HEAD answers headers only — run the probe (side-effect-free)
+				// so the caller still observes freshness, but send no body.
+				res.writeHead(200, {
+					"content-type": "application/json; charset=utf-8",
+					"cache-control": "no-store",
+				});
+				res.end();
+				return;
+			}
+			return zoteroPanelSendJson(res, 200, { ...check, task: updateTaskStatus() });
+		},
+	}));
+
+	// POST /update/run — executes the install-mode branch. CSRF guards
+	// mirror the panel RPC route: custom header + same-origin metadata.
+	targetCtx.effect(() => host.register({
+		kind: "exact",
+		path: `${UPDATE_API_ROOT}/run`,
+		handler: async (req, res) => {
+			if (req.method !== "POST") {
+				return zoteroPanelSendJson(res, 405, { ok: false, error: "method-not-allowed" });
+			}
+			if (req.headers["x-dsh-openalex4dsh"] !== "1") {
+				return zoteroPanelSendJson(res, 403, { ok: false, error: "csrf-header-required" });
+			}
+			const fetchSite = req.headers["sec-fetch-site"];
+			if (fetchSite !== undefined && fetchSite !== "same-origin" && fetchSite !== "none") {
+				return zoteroPanelSendJson(res, 403, { ok: false, error: "cross-site-blocked" });
+			}
+			if (updateTask.phase === "updating") {
+				return zoteroPanelSendJson(res, 409, { ok: false, error: "update-in-progress", task: updateTaskStatus() });
+			}
+			updateTask.phase = "updating";
+			let result;
+			try {
+				const mode = await detectInstallMode();
+				result = mode === "link" ? await updateViaGitPull() : await updateViaPnpm();
+			} catch (error) {
+				result = { ok: false, before: null, after: null, message: String(error?.message ?? error) };
+			}
+			updateTask.run = result;
+			updateTask.phase = result.ok === true ? "done" : (result.blocked != null ? "blocked" : "error");
+			if (result.ok === true) updateTask.pendingRestart = true;
+			return zoteroPanelSendJson(res, 200, {
+				ok: result.ok === true,
+				before: result.before ?? null,
+				after: result.after ?? null,
+				message: result.message ?? "",
+				blocked: result.blocked ?? null,
+				pendingRestart: updateTask.pendingRestart,
+				task: updateTaskStatus(),
+			});
+		},
+	}));
 }
 
 /* ------------------------------------------------------------------ */
@@ -3258,220 +3659,6 @@ function renderOpenReviewPaper(value) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Zotero item retyping — itemType is immutable after creation         */
-/* ------------------------------------------------------------------ */
-
-/* Zotero refuses to change an item's type, and the vendored server's
- * update_item rejects `itemType` outright (it has no dedicated option). The
- * only supported route is to create a new item of the target type, move the
- * attachments over, and trash the source. Everything here runs through the
- * same server.mjs instance the panel and the agent tools use. */
-const ZOTERO_STORAGE_ROOT = process.env.ZOTERO_STORAGE_ROOT || path.join(os.homedir(), "Zotero", "storage");
-const ZOTERO_WRITE_KEY_FILE = path.join(ZOTERO_VENDOR_DIR, ".zotero-data", "local-api-keys.json");
-const ZOTERO_API_BASE = (process.env.ZOTERO_URL || "http://127.0.0.1:23119").replace(/\/+$/u, "");
-
-/** Keys an item carries for Zotero itself; never copied into new metadata. */
-const ZOTERO_RETYPE_SKIP_FIELDS = new Set([
-	"key", "version", "itemType", "creators", "tags", "collections", "relations",
-	"parentItem", "deleted", "dateAdded", "dateModified", "abstractNote", "title"
-]);
-
-/** Call one MCP tool on the shared Zotero server instance. */
-async function zoteroToolCall(name, args) {
-	const bridge = zoteroBridgeRuntime;
-	if (bridge === null) throw new Error("the Zotero bridge is not running yet; open the Zotero tab once and retry");
-	const result = await bridge.rpc("tools/call", { name, arguments: args });
-	const blocks = Array.isArray(result?.content) ? result.content : [];
-	const text = blocks.filter((block) => typeof block?.text === "string").map((block) => block.text).join("\n");
-	if (result?.isError === true) throw new Error(`${name} failed: ${text === "" ? "unknown error" : text}`);
-	return { text, structured: result?.structuredContent ?? null };
-}
-
-/** Read one item in its raw Zotero shape through the panel's own resource. */
-async function zoteroReadItemResource(library, key) {
-	const bridge = zoteroBridgeRuntime;
-	if (bridge === null) throw new Error("the Zotero bridge is not running yet; open the Zotero tab once and retry");
-	const result = await bridge.rpc("resources/read", { uri: `ui://zotero/lib/${library}/item/${key}.json` });
-	const text = Array.isArray(result?.contents) ? String(result.contents[0]?.text ?? "") : "";
-	if (text === "") throw new Error(`could not read item ${key}`);
-	return JSON.parse(text);
-}
-
-/** The new item's key, from the structured payload or the human line. */
-function extractZoteroItemKey(result) {
-	const structured = result.structured;
-	for (const field of ["key", "itemKey", "item"]) {
-		const value = structured?.[field];
-		if (typeof value === "string" && /^[A-Z0-9]{8}$/u.test(value)) return value;
-	}
-	const match = /(?:\bas\s+|\bkey\s+)([A-Z0-9]{8})\b/u.exec(result.text) ?? /\b([A-Z0-9]{8})\b/u.exec(result.text);
-	return match === null ? "" : match[1];
-}
-
-/** Copy each PDF attachment of the source item onto the new item. */
-async function zoteroCarryPdfs(source, newKey, library) {
-	const carried = [];
-	const skipped = [];
-	for (const attachment of source.attachments ?? []) {
-		if (attachment?.isPdf !== true) continue;
-		const attachmentKey = str(attachment.key);
-		const filename = str(attachment.filename);
-		const sourcePath = path.join(ZOTERO_STORAGE_ROOT, attachmentKey, filename);
-		if (!(await fileExists(sourcePath))) {
-			skipped.push(`${attachmentKey}: file not found at ${sourcePath}`);
-			continue;
-		}
-		await mkdir(ZOTERO_IMPORT_ROOT, { recursive: true });
-		const staged = path.join(ZOTERO_IMPORT_ROOT, `${Date.now()}-${path.basename(sourcePath)}`);
-		await copyFile(sourcePath, staged);
-		try {
-			const title = str(attachment.title);
-			await zoteroToolCall("attach_pdf", {
-				key: newKey,
-				pdfPath: path.basename(staged),
-				...(title === "" ? {} : { title }),
-				library
-			});
-			carried.push(attachmentKey);
-		} finally {
-			await unlink(staged).catch(() => {});
-		}
-	}
-	return { carried, skipped };
-}
-
-/**
- * The persisted Zotero write key and the server id it belongs to.
- * The key file is keyed by server id (`{ "<serverId>": "<key>" }`), and Zotero
- * rejects writes that omit `Zotero-Server-ID` with HTTP 428.
- */
-async function zoteroWriteKey() {
-	try {
-		const stored = JSON.parse(await readFile(ZOTERO_WRITE_KEY_FILE, "utf8"));
-		for (const [serverId, value] of Object.entries(stored)) {
-			if (typeof value === "string" && /^[A-Za-z0-9]{16,64}$/u.test(value)) {
-				return { apiKey: value, serverId };
-			}
-		}
-	} catch {
-		// No key file yet.
-	}
-	return { apiKey: "", serverId: "" };
-}
-
-/** Move one item to the Zotero trash (the API's DELETE does exactly that). */
-async function zoteroTrashItem(library, key) {
-	const { apiKey, serverId } = await zoteroWriteKey();
-	if (apiKey === "") {
-		return { trashed: false, reason: `no saved Zotero write key at ${ZOTERO_WRITE_KEY_FILE}; approve one write in Zotero choosing "Always Allow", then trash ${key} manually or retry` };
-	}
-	const prefix = library === "user" ? "/api/users/0" : `/api/groups/${library.slice(1)}`;
-	const auth = { "Zotero-API-Key": apiKey, "Zotero-Server-ID": serverId };
-	// Zotero 428s a write that omits the version precondition, so read the
-	// library's current version first and pass it as If-Unmodified-Since-Version.
-	const probe = await fetch(`${ZOTERO_API_BASE}${prefix}/items?limit=1`, { headers: auth });
-	const version = probe.headers.get("last-modified-version");
-	if (probe.ok !== true || version === null) {
-		return { trashed: false, reason: `could not read the library version (HTTP ${String(probe.status)})` };
-	}
-	const response = await fetch(`${ZOTERO_API_BASE}${prefix}/items?itemKey=${encodeURIComponent(key)}`, {
-		method: "DELETE",
-		headers: { ...auth, "If-Unmodified-Since-Version": version }
-	});
-	if (response.status !== 204) {
-		const body = await response.text().catch(() => "");
-		return { trashed: false, reason: `Zotero refused the delete (HTTP ${String(response.status)}): ${body.slice(0, 200)}` };
-	}
-	return { trashed: true, reason: "" };
-}
-
-const ZOTERO_RETYPE_PARAMETERS = {
-	type: "object",
-	additionalProperties: false,
-	properties: {
-		key: { type: "string", description: "8-character key of the item to retype." },
-		item_type: { type: "string", description: "Target Zotero item type, e.g. conferencePaper, journalArticle, preprint, report, thesis." },
-		library: { type: "string", description: "Library: \"user\" (My Library, default) or \"g<groupId>\"." }
-	},
-	required: ["key", "item_type"]
-};
-
-const ZOTERO_RETYPE_OUTPUT = {
-	type: "object",
-	properties: {
-		source_key: { type: "string" },
-		new_key: { type: "string" },
-		source_type: { type: "string" },
-		new_type: { type: "string" },
-		attachments_carried: { type: "array", items: { type: "string" } },
-		attachments_skipped: { type: "array", items: { type: "string" } },
-		source_trashed: { type: "boolean" },
-		trash_issue: { oneOf: [{ type: "string" }, { type: "null" }] },
-		next_step: { type: "string" }
-	},
-	required: ["source_key", "new_key", "new_type", "source_trashed"]
-};
-
-async function executeZoteroRetype(args) {
-	const key = str(args.key).toUpperCase();
-	if (!/^[23456789ABCDEFGHIJKLMNPQRSTUVWXYZ]{8}$/u.test(key)) {
-		throw new Error(`key must be an 8-character Zotero item key (got "${String(args.key)}")`);
-	}
-	const itemType = str(args.item_type);
-	if (itemType === "") throw new Error("item_type is required (e.g. conferencePaper)");
-	const library = str(args.library) === "" ? "user" : str(args.library);
-	const source = await zoteroReadItemResource(library, key);
-	if (source.itemType === itemType) throw new Error(`item ${key} is already a ${itemType}`);
-	const metadata = {
-		itemType,
-		title: str(source.fields?.title ?? source.title),
-		creators: Array.isArray(source.creators) ? source.creators : []
-	};
-	if (str(source.abstract) !== "") metadata.abstractNote = source.abstract;
-	for (const [field, value] of Object.entries(source.fields ?? {})) {
-		if (ZOTERO_RETYPE_SKIP_FIELDS.has(field)) continue;
-		if (typeof value === "string" && value !== "") metadata[field] = value;
-	}
-	// Some fields only exist on certain types; a conference paper rejects the
-	// preprint's repository field outright.
-	if (itemType !== "preprint" && itemType !== "software") delete metadata.repository;
-	const created = await zoteroToolCall("add_item", {
-		metadata,
-		tags: Array.isArray(source.tags) ? source.tags : [],
-		collections: Array.isArray(source.collections) ? source.collections : [],
-		library
-	});
-	const newKey = extractZoteroItemKey(created);
-	if (newKey === "") throw new Error(`Zotero created the item but returned no key: ${created.text.slice(0, 200)}`);
-	const { carried, skipped } = await zoteroCarryPdfs(source, newKey, library);
-	const trash = await zoteroTrashItem(library, key);
-	return {
-		source_key: key,
-		new_key: newKey,
-		source_type: String(source.itemType),
-		new_type: itemType,
-		attachments_carried: carried,
-		attachments_skipped: skipped,
-		source_trashed: trash.trashed,
-		trash_issue: trash.trashed ? null : trash.reason,
-		next_step: trash.trashed
-			? `Done: ${newKey} is a ${itemType}; the old ${key} sits in the Zotero trash.`
-			: `Recreated as ${newKey} (${itemType}). Move the old ${key} to the trash yourself: ${trash.reason}`
-	};
-}
-
-function renderZoteroRetype(value) {
-	const lines = [];
-	lines.push(`Retyped ${value.source_key} (${value.source_type}) → ${value.new_key} (${value.new_type})`);
-	lines.push(`PDF attachments carried: ${value.attachments_carried.length === 0 ? "(none)" : value.attachments_carried.join(", ")}`);
-	if (value.attachments_skipped.length > 0) lines.push(`Skipped: ${value.attachments_skipped.join("; ")}`);
-	lines.push(`Source trashed: ${value.source_trashed ? "yes" : "NO"}`);
-	if (value.trash_issue !== null) lines.push(value.trash_issue);
-	lines.push(value.next_step);
-	return [{ type: "text", text: lines.join("\n") }];
-}
-
-/* ------------------------------------------------------------------ */
 /* Registration                                                        */
 /* ------------------------------------------------------------------ */
 
@@ -3491,7 +3678,30 @@ const ACADEMIC_SEARCH_POLICY = [
 	"- web_search stays for news, blogs, docs, and anything OpenAlex does not index.",
 ].join("\n");
 
+/* Zotero highlight save policy: session highlights are provisional; turning
+ * one into a real Zotero annotation is the user's decision, never the agent's
+ * initiative. The bridge appends a matching per-call reminder to highlight
+ * results (scripts/mcp-endpoint.mjs); this section carries
+ * the standing rule. */
+const ZOTERO_HIGHLIGHT_SAVE_POLICY = [
+	"Zotero session highlights are provisional. Apply this policy whenever you use the Zotero MCP highlight tool (mcp__openalex4zotero_stdio__highlight, actions add/save/clear).",
+	"- After creating a highlight, you must tell the user that the highlight exists only for the current session and that it can be saved into Zotero as a real annotation.",
+	"- The add action can never persist by itself; never call the save action on your own initiative — do not persist highlights without an explicit user instruction.",
+	"- Call the save action only when the user explicitly authorizes saving (e.g. \"save these highlights/annotations\"); pass ids when they mean specific ones.",
+].join("\n");
+
 function apply(ctx) {
+	/* Publish our own install paths as a service so downstream rows in this
+	 * patch (mcp-zotero-ext) can resolve the vendored bridge relative to
+	 * import.meta.url — wherever this package is linked from — instead of
+	 * hard-coding dshHomePath('plugin-packs', 'openalex4dsh', ...). */
+	if (typeof ctx.provide === "function") {
+		ctx.provide("openalex4dshPaths", {
+			vendorDir: ZOTERO_VENDOR_DIR,
+			bridgeScript: path.join(ZOTERO_VENDOR_DIR, "dsh-bridge.mjs"),
+			panelHtml: ZOTERO_PANEL_HTML,
+		});
+	}
 	const systemPrompt = ctx.get("systemPrompt");
 	if (systemPrompt !== undefined) {
 		ctx.effect(() => systemPrompt.section({
@@ -3499,6 +3709,11 @@ function apply(ctx) {
 			order: 1990,
 			text: ACADEMIC_SEARCH_POLICY,
 		}), "openalex4dsh: academic search policy");
+		ctx.effect(() => systemPrompt.section({
+			name: "openalex4dsh:zotero-highlight-save",
+			order: 1991,
+			text: ZOTERO_HIGHLIGHT_SAVE_POLICY,
+		}), "openalex4dsh: Zotero highlight save policy");
 	}
 
 	ctx.tools.register({
@@ -3559,17 +3774,6 @@ function apply(ctx) {
 	});
 
 	ctx.tools.register({
-		name: "zotero_retype_item",
-		description: "Change a Zotero item's type. Zotero makes itemType immutable, so this recreates the item under the target type (title, creators, fields, abstract, tags and collections carried over), re-attaches its PDFs, then moves the source item to the Zotero trash. Use it when a record landed as a preprint but is really a conferencePaper / journalArticle. Returns the new key; the old key is in the trash.",
-		parameters: ZOTERO_RETYPE_PARAMETERS,
-		output: { schema: ZOTERO_RETYPE_OUTPUT, render: (_args, value) => renderZoteroRetype(value) },
-		timeoutMs: 300_000,
-		async execute(args) {
-			return await executeZoteroRetype(args);
-		}
-	});
-
-	ctx.tools.register({
 		name: "openreview_search",
 		description: "Search OpenReview (ICLR / NeurIPS / ICML / TMLR submissions and preprints) by keyword or title prefix — the venue OpenAlex lags on, often by months before a DOI exists. Returns note ids, venue, year, authors, an abstract excerpt and forum links; results are re-ranked locally because the API's own ordering is unreliable. Pass venue (e.g. 'ICLR.cc/2025/Conference') to scope it. For one paper's details, decision, ratings or PDF use openreview_paper.",
 		parameters: OPENREVIEW_PARAMETERS,
@@ -3602,14 +3806,16 @@ function apply(ctx) {
 		}
 	});
 
-	// Zotero panel data plane. Fault-isolated: compositions without a
-	// webServer service simply never mount the routes.
+	// Zotero panel data plane + self-update routes. Fault-isolated:
+	// compositions without a webServer service simply never mount them.
 	const webServerHost = ctx.get("webServer");
 	if (webServerHost !== undefined) {
 		registerZoteroPanelHttp(webServerHost, ctx);
+		registerSelfUpdateHttp(webServerHost, ctx);
 	} else {
 		ctx.inject(["webServer"], (sub) => {
 			registerZoteroPanelHttp(sub.webServer, sub);
+			registerSelfUpdateHttp(sub.webServer, sub);
 		});
 	}
 }

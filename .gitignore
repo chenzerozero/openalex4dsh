@@ -13,3 +13,6 @@ coverage/
 vendor/zotero-mcp/.runtime-zotero-bridge.json
 vendor/zotero-mcp/.zotero-import/
 vendor/zotero-mcp/.zotero-data/
+
+# session handoff notes (working docs, not part of the shipped plugin)
+docs/handoff/

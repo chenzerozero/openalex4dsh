@@ -1,13 +1,15 @@
 # OpenAlex4DSH
 
 [![npm version](https://img.shields.io/npm/v/openalex4dsh.svg)](https://www.npmjs.com/package/openalex4dsh)
+[![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/chenzerozero/openalex4dsh)
+[![dsh.so install · dsh 0.2.3-alpha.4](https://cdn.dsh.so/badge/install/openalex4dsh-chenzerozero@0.2.3-alpha.4.svg)](https://www.dsh.so/artifact/openalex4dsh-chenzerozero/?ref=badge-install)
 
 **English** | [中文](README.zh.md)
 
 A [DeepSeek Harness](https://github.com/deepseek-ai) plugin that closes the loop
 **search → download → file into Zotero → read and highlight** for an agent: OpenAlex and
 OpenReview discovery, PDF download, a Zotero sidebar reader, BibTeX, entity resolution,
-and item retyping.
+and session highlights you can save back to Zotero.
 
 ## Tools
 
@@ -20,16 +22,23 @@ and item retyping.
 | `openreview_paper` | One submission: decision, ratings, links; `download: true` saves the PDF. |
 | `paper_bibtex` | BibTeX for 1–50 DOIs or OpenAlex ids, optional Crossref enrichment. |
 | `entity_lookup` | Resolve authors, venues, publishers, institutions. |
-| `zotero_retype_item` | Change an item's type: recreate, carry the PDFs, trash the source. |
 | `zotero_import_path` | Convert a path into one the Zotero host can read (WSL → UNC). |
 
-The bundled Zotero MCP server adds 21 tools under `mcp__openalex4zotero_stdio__*`.
+The bundled Zotero MCP server exposes 16 tools under `mcp__openalex4zotero_stdio__*`:
+the ZCode server's read/write tools plus `trash_item` (move an item to the Zotero
+trash — a soft, recoverable delete) and the merged panel tools the bridge owns
+(`open_item` incl. list mode, `highlight` with actions add/save/clear).
+`panel_launch_zotero`, `panel_refresh` and `authorize_writes` stay panel-callable
+but hidden from the agent's tool list; everything else runs through the vendored
+server.
 
 ## Zotero panel
 
 A Zotero tab in DSH's right sidebar (Ctrl/Cmd+Alt+Z): library browser plus the vendored
 PDF reader with highlights. It shares one server instance with the agent tools, so
-highlights and state are common to both.
+highlights and state are common to both. The tab's toolbar counts the highlights that
+are not saved yet and offers **Save to Zotero**; the agent is instructed to tell you
+about unsaved highlights and to persist them only when you ask.
 
 ## Install
 
@@ -51,24 +60,19 @@ Or in the DSH **Plugin Manager**: *Add plugin* → point at the package director
 
 ## Attribution
 
-The Zotero half of this plugin is **ZCode's Zotero MCP server 0.2.1 (MIT, © 2026 ZCode)**,
-vendored under `vendor/zotero-mcp/`:
+This repo is developed based on several amazing prior works:
 
-| Item | Status |
-| --- | --- |
-| `server.mjs`, `ui/panel.html` | Verbatim; only `APP_NAME` and `USER_AGENT` changed. |
-| `LICENSE`, `THIRD_PARTY_NOTICES.txt` | Preserved verbatim. |
-| `dsh-bridge.mjs`, `client.js`, all `paper_*` / `openreview_*` / `zotero_*` tools | Original to this project. |
-
-Provenance and local changes: [`VENDORED.md`](vendor/zotero-mcp/VENDORED.md). MIT permits
-this reuse with the notices kept, which they are. No endorsement by ZCode is implied.
+- **ZCode Zotero MCP server 0.2.1** (MIT, © 2026 ZCode): `vendor/zotero-mcp/` (see `vendor/zotero-mcp/LICENSE` and `THIRD_PARTY_NOTICES.txt`)
+    The origin of this plugin's Zotero half (vendored).
+- **dsh-plugin (DSH Plugin Hub)**: https://dsh-plugin.org
+    The community marketplace whose per-plugin update-queue model this plugin's auto-update borrows.
 
 ## Limits
 
 - OpenReview gates note detail and PDFs behind a challenge; this plugin authenticates
   rather than circumventing it.
-- Zotero `itemType` is immutable — `zotero_retype_item` recreates and moves the old item to
-  the Zotero trash, where it stays recoverable.
+- Zotero `itemType` is immutable; there is no in-place retyping. To change an item's type,
+  re-create it with `add_item` and move the old one to the trash with `trash_item`.
 - OpenAlex archive copies cost $0.01 and are used only when no free source exists.
 - An existing PDF in `papers/` is never overwritten.
 

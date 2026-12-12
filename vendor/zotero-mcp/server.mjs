@@ -36668,165 +36668,6 @@ function findInPage(page, quote, from = 0) {
   }
   return null;
 }
-function findQuote(pages, quote, preferredPage) {
-  const order = preferredPage !== void 0 && pages[preferredPage] ? [pages[preferredPage], ...pages.filter((page) => page.index !== preferredPage)] : pages;
-  for (const page of order) {
-    const match = findInPage(page, quote);
-    if (match) return match;
-  }
-  for (let index = 0; index + 1 < pages.length; index++) {
-    const a = pages[index];
-    const b = pages[index + 1];
-    const joined = { ...a, text: `${a.text}
-${b.text}` };
-    const match = findInPage(joined, quote);
-    if (match && match.start < a.text.length && match.end > a.text.length)
-      return { pageIndex: a.index, start: match.start, end: a.text.length };
-  }
-  return null;
-}
-var ASCII_WIDTHS = [
-  278,
-  278,
-  355,
-  556,
-  556,
-  889,
-  667,
-  191,
-  333,
-  333,
-  389,
-  584,
-  278,
-  333,
-  278,
-  278,
-  556,
-  556,
-  556,
-  556,
-  556,
-  556,
-  556,
-  556,
-  556,
-  556,
-  278,
-  278,
-  584,
-  584,
-  584,
-  556,
-  1015,
-  667,
-  667,
-  722,
-  722,
-  667,
-  611,
-  778,
-  722,
-  278,
-  500,
-  667,
-  556,
-  833,
-  722,
-  778,
-  667,
-  778,
-  722,
-  667,
-  611,
-  722,
-  667,
-  944,
-  667,
-  667,
-  611,
-  278,
-  278,
-  278,
-  469,
-  556,
-  333,
-  556,
-  556,
-  500,
-  556,
-  556,
-  278,
-  556,
-  556,
-  222,
-  222,
-  500,
-  222,
-  833,
-  556,
-  556,
-  556,
-  556,
-  333,
-  500,
-  278,
-  556,
-  500,
-  722,
-  500,
-  500,
-  500,
-  334,
-  260,
-  334,
-  584
-];
-function charWidth(char) {
-  const code = char.codePointAt(0) ?? 32;
-  if (code >= 32 && code < 127) return ASCII_WIDTHS[code - 32];
-  if (code >= 11904 && code <= 40959 || code >= 44032 && code <= 55215 || code >= 65280 && code <= 65519) return 1e3;
-  return 556;
-}
-function fraction(text, offset) {
-  let before = 0;
-  let total = 0;
-  let index = 0;
-  for (const char of text) {
-    const width = charWidth(char);
-    if (index < offset) before += width;
-    total += width;
-    index += char.length;
-  }
-  return total ? before / total : 0;
-}
-function rectsFor(page, start, end) {
-  const rects = [];
-  for (const span of page.spans) {
-    if (span.end <= start || span.start >= end) continue;
-    const text = page.text.slice(span.start, span.end);
-    const from = Math.max(start, span.start) - span.start;
-    const to = Math.min(end, span.end) - span.start;
-    const x1 = span.x + span.width * fraction(text, from);
-    const x2 = span.x + span.width * fraction(text, to);
-    const rect = [x1, span.y - span.size * 0.25, x2, span.y + span.size * 0.75];
-    const last = rects.at(-1);
-    if (last && Math.abs(last[1] - rect[1]) < span.size * 0.3 && rect[0] - last[2] < span.size * 1.5 && rect[0] >= last[0] - 1) {
-      last[2] = Math.max(last[2], rect[2]);
-      last[1] = Math.min(last[1], rect[1]);
-      last[3] = Math.max(last[3], rect[3]);
-    } else rects.push(rect);
-  }
-  return rects.map((rect) => rect.map((value) => Math.round(value * 1e3) / 1e3));
-}
-function sortIndex(page, offset, rects) {
-  const top = rects.length ? Math.max(0, Math.floor(page.originY + page.height - Math.max(...rects.map((rect) => rect[3])))) : 0;
-  const pad = (value, width) => String(Math.min(Math.max(Math.floor(value), 0), 10 ** width - 1)).padStart(width, "0");
-  return `${pad(page.index, 5)}|${pad(offset, 6)}|${pad(top, 5)}`;
-}
-function textAt(page, start, end) {
-  return readableText(page.text.slice(start, end)).replace(/\s+/g, " ");
-}
 function parsePages(spec, pageCount) {
   const result = /* @__PURE__ */ new Set();
   for (const part of spec.split(",").map((piece) => piece.trim()).filter(Boolean)) {
@@ -139666,12 +139507,33 @@ var ZoteroSession = class {
   }
   async annotationsDoc(library, attachmentKey) {
     await this.ready();
+    const annotations = await this.library.annotations(library, attachmentKey);
+    const sessionHighlights = this.highlights.filter((highlight) => highlight.library === library && highlight.attachmentKey === attachmentKey);
+    // Convert existing Zotero annotations to session-highlight format so the
+    // panel renders them alongside agent highlights. savedAs prevents re-saving
+    // and marks them as permanent (not clearable by clear_highlights).
+    const savedHighlights = annotations
+      .filter((annotation) => annotation.type === "highlight")
+      .map((annotation) => ({
+        id: `saved-${annotation.key}`,
+        library,
+        attachmentKey,
+        itemKey: attachmentKey,
+        pageIndex: annotation.pageIndex,
+        pageLabel: annotation.pageLabel,
+        quote: annotation.text,
+        comment: annotation.comment,
+        color: annotation.color,
+        rects: annotation.rects,
+        createdAt: 0,
+        savedAs: annotation.key
+      }));
     return {
       library,
       attachmentKey,
       version: this.library.versionOf(library),
-      annotations: await this.library.annotations(library, attachmentKey),
-      highlights: this.highlights.filter((highlight) => highlight.library === library && highlight.attachmentKey === attachmentKey)
+      annotations,
+      highlights: [...sessionHighlights, ...savedHighlights]
     };
   }
   /** 全库注释检索：按文本 / 评论 / 标签匹配，可限定条目、集合与颜色。 */
@@ -139704,36 +139566,6 @@ var ZoteroSession = class {
   // -------------------------------------------------------------------------
   // Agent 高亮
   // -------------------------------------------------------------------------
-  /** 在 PDF 中定位引文并加一条 Agent 高亮；返回高亮与引文在 PDF 中的实际写法。 */
-  async highlight(library, key, options) {
-    const { item, attachment, pdf } = await this.pdfText(library, key);
-    const preferred = options.page !== void 0 ? pageIndexFor(pdf.pages, options.page) : void 0;
-    const match = findQuote(pdf.pages, options.quote, preferred);
-    if (!match)
-      throw new ZoteroError(
-        "quote_not_found",
-        `Could not find the quote in "${summarize(item).title}". Copy the passage exactly from read_fulltext or find_in_pdf (a shorter, distinctive quote works best).`
-      );
-    const page = pdf.pages[match.pageIndex];
-    const rects = rectsFor(page, match.start, match.end);
-    const highlight = {
-      id: `h${++this.highlightSeq}`,
-      library,
-      attachmentKey: attachment.key,
-      itemKey: item.key,
-      pageIndex: page.index,
-      pageLabel: page.label,
-      quote: textAt(page, match.start, match.end),
-      comment: options.comment?.trim() ?? "",
-      color: resolveColor(options.color),
-      rects,
-      createdAt: Date.now()
-    };
-    this.highlights.push(highlight);
-    this.emit({ kind: "state" });
-    this.emit({ kind: "library", library });
-    return { highlight, exact: highlight.quote };
-  }
   findHighlights(ids, key) {
     if (ids?.length) {
       const missing = ids.filter((id) => !this.highlights.some((highlight) => highlight.id === id));
@@ -139742,51 +139574,6 @@ var ZoteroSession = class {
     }
     if (key) return this.highlights.filter((highlight) => highlight.itemKey === key || highlight.attachmentKey === key);
     return [...this.highlights];
-  }
-  clearHighlights(ids, key) {
-    const remove = new Set(this.findHighlights(ids, key).map((highlight) => highlight.id));
-    this.highlights = this.highlights.filter((highlight) => !remove.has(highlight.id));
-    if (remove.size) {
-      this.emit({ kind: "state" });
-      for (const library of new Set(this.libraries.map((entry) => entry.id))) this.emit({ kind: "library", library });
-    }
-    return remove.size;
-  }
-  /** 把 Agent 高亮保存为 Zotero 高亮注释。已保存的跳过。 */
-  async saveHighlights(highlights) {
-    const pending = highlights.filter((highlight) => !highlight.savedAs);
-    if (!pending.length) return [];
-    const byLibrary = /* @__PURE__ */ new Map();
-    for (const highlight of pending) byLibrary.set(highlight.library, [...byLibrary.get(highlight.library) ?? [], highlight]);
-    const saved = [];
-    for (const [library, list] of byLibrary) {
-      const objects = [];
-      for (const highlight of list) {
-        const { pdf } = await this.pdfText(library, highlight.attachmentKey);
-        const page = pdf.pages[highlight.pageIndex];
-        const match = findQuote([page], highlight.quote);
-        objects.push({
-          itemType: "annotation",
-          parentItem: highlight.attachmentKey,
-          annotationType: "highlight",
-          annotationText: highlight.quote,
-          annotationComment: highlight.comment,
-          annotationColor: highlight.color,
-          annotationPageLabel: highlight.pageLabel,
-          annotationSortIndex: sortIndex(page, match?.start ?? 0, highlight.rects),
-          annotationPosition: JSON.stringify({ pageIndex: highlight.pageIndex, rects: highlight.rects }),
-          tags: []
-        });
-      }
-      const keys = await this.writer.create(library, "items", objects);
-      list.forEach((highlight, index) => {
-        highlight.savedAs = keys[index];
-        saved.push({ id: highlight.id, key: keys[index] });
-      });
-      this.emit({ kind: "library", library });
-    }
-    this.emit({ kind: "state" });
-    return saved;
   }
   // -------------------------------------------------------------------------
   // 写入
@@ -140431,76 +140218,6 @@ ${entry.bib}`).join("\n\n"),
       return {
         text: `Showing ${keys.length - missing.length} item(s) in the Zotero panel under "${input2.title}".${missing.length ? ` Unknown keys skipped: ${missing.join(", ")}.` : ""}`,
         structured: { library, keys, view: "items" }
-      };
-    }
-  );
-  register(
-    "highlight",
-    {
-      description: `Highlight a passage in an item's PDF with an optional comment, shown in the panel's reader as your highlight (distinct from the user's). It lasts for this session; use save: true or save_highlights to store it as a real Zotero annotation. The quote must be copied from the PDF text (read_fulltext / find_in_pdf); matching ignores case, spacing and hyphenation, and "start \u2026 end" spans a longer passage.`,
-      input: {
-        key: keyParam.describe("Item key or PDF attachment key."),
-        quote: external_exports.string().min(3).max(5e3),
-        page: external_exports.number().int().min(1).optional().describe("Physical page to look on first."),
-        comment: external_exports.string().max(5e3).optional(),
-        color: external_exports.string().optional().describe(`${Object.keys(COLORS).join(", ")} or #rrggbb (default purple).`),
-        save: external_exports.boolean().optional().describe(`Also save it to Zotero as an annotation now.${writeNote}`),
-        open: external_exports.boolean().optional().describe("Open the reader at the highlight (default true)."),
-        library: libraryParam
-      },
-      openPanel: true,
-      timeoutMs: LIMITS.authorizeTimeoutMs + 6e4
-    },
-    async (input2) => {
-      const library = lib(input2);
-      const { highlight, exact } = await session2.highlight(library, input2.key, {
-        quote: input2.quote,
-        page: input2.page,
-        comment: input2.comment,
-        color: input2.color
-      });
-      if (input2.open !== false)
-        session2.show({ kind: "reader", library, itemKey: highlight.itemKey, attachmentKey: highlight.attachmentKey, pageIndex: highlight.pageIndex, highlightId: highlight.id });
-      let saved = "";
-      if (input2.save) {
-        const [result] = await session2.saveHighlights([highlight]);
-        saved = result ? ` Saved to Zotero as annotation ${result.key}.` : "";
-      }
-      return {
-        text: `Highlighted ${highlight.id} on page ${highlight.pageIndex + 1}${highlight.pageLabel !== String(highlight.pageIndex + 1) ? ` (printed ${highlight.pageLabel})` : ""}: \u201C${exact}\u201D.${saved}`,
-        structured: { library, highlight: { id: highlight.id, page: highlight.pageIndex + 1, attachmentKey: highlight.attachmentKey, savedAs: highlight.savedAs ?? null } }
-      };
-    }
-  );
-  register(
-    "clear_highlights",
-    {
-      description: "Remove your session highlights from the panel: the given ids, all on one item, or all. Annotations already saved to Zotero stay in Zotero.",
-      input: {
-        ids: external_exports.array(external_exports.string()).optional(),
-        key: keyParam.optional().describe("Remove all highlights on this item or attachment.")
-      },
-      readOnly: true
-    },
-    async (input2) => {
-      const count = session2.clearHighlights(input2.ids, input2.key);
-      return { text: `Removed ${count} highlight(s).`, structured: { removed: count } };
-    }
-  );
-  register(
-    "save_highlights",
-    {
-      description: `Save your session highlights to Zotero as highlight annotations on the PDF (with their comments), so they stay in the user's library. Without ids, saves all unsaved highlights (or those on key).${writeNote}`,
-      input: { ids: external_exports.array(external_exports.string()).optional(), key: keyParam.optional() },
-      timeoutMs: LIMITS.authorizeTimeoutMs + 6e4
-    },
-    async (input2) => {
-      const highlights = session2.findHighlights(input2.ids, input2.key);
-      const saved = await session2.saveHighlights(highlights);
-      const already = highlights.length - saved.length;
-      return {
-        text: saved.length ? `Saved ${saved.length} highlight(s) to Zotero: ${saved.map((entry) => `${entry.id} \u2192 ${entry.key}`).join(", ")}.${already ? ` ${already} were already saved.` : ""}` : "Nothing to save; those highlights are already in Zotero.",
-        structured: { saved }
       };
     }
   );

@@ -13,6 +13,12 @@ window.__ModuleLoader__.load({
     // because no-cors turns any response into an opaque success.
     const ZOTERO_API_PROBE_URL = 'http://127.0.0.1:23119/api/users/0/items/top?limit=1';
     const MCP_PROBE_TIMEOUT_MS = 4000;
+    // Self-update control (host routes registered in index.js).
+    const UPDATE_CHECK_URL = '/api/openalex4dsh/update/check';
+    const UPDATE_RUN_URL = '/api/openalex4dsh/update/run';
+    const UPDATE_CHECK_TIMEOUT_MS = 30000;
+    // pnpm add can be slow on a cold store; git pull stays far below this.
+    const UPDATE_RUN_TIMEOUT_MS = 330000;
 
     const zh = {
       title: 'OpenAlex API key',
@@ -34,6 +40,21 @@ window.__ModuleLoader__.load({
       guideDesc: '文献库浏览、PDF 阅读与高亮标注',
       shortcutLabel: '打开 Zotero 面板',
       shortcutNoSession: '当前没有可打开面板的会话',
+      saveHighlights: '保存到 Zotero',
+      highlightsUnsavedSuffix: '条高亮未保存',
+      saveHighlightsDone: '高亮保存完成',
+      saveHighlightsFailed: '保存高亮失败',
+      updateTitle: '插件更新',
+      updateCheck: '检查更新',
+      updateChecking: '检查中…',
+      updateRun: '更新',
+      updateUpdating: '更新中…',
+      updateUpToDate: '已是最新版本',
+      updateAvailable: '发现新版本',
+      updateAheadOfRegistry: '本地版本领先 npm 最新版',
+      updateBadgeAhead: '（领先）',
+      updatePendingRestart: '更新已应用，请重载或重启 DSH 使新版本生效。',
+      updateFailed: '检查/更新失败',
     };
     const en = {
       title: 'OpenAlex API key',
@@ -55,6 +76,21 @@ window.__ModuleLoader__.load({
       guideDesc: 'Library browsing, PDF reading, and highlight annotations',
       shortcutLabel: 'Open the Zotero panel',
       shortcutNoSession: 'No session is on screen',
+      saveHighlights: 'Save to Zotero',
+      highlightsUnsavedSuffix: 'unsaved highlight(s)',
+      saveHighlightsDone: 'Highlights saved',
+      saveHighlightsFailed: 'Saving highlights failed',
+      updateTitle: 'Plugin update',
+      updateCheck: 'Check update',
+      updateChecking: 'Checking…',
+      updateRun: 'Update',
+      updateUpdating: 'Updating…',
+      updateUpToDate: 'Up to date',
+      updateAvailable: 'Update available',
+      updateAheadOfRegistry: 'Local version is ahead of the npm latest',
+      updateBadgeAhead: ' (ahead)',
+      updatePendingRestart: 'Update applied; reload or restart DSH to activate it.',
+      updateFailed: 'Check/update failed',
     };
 
     /** Reject if `promise` has not settled within `ms`. */
@@ -159,6 +195,23 @@ window.__ModuleLoader__.load({
       hint: { margin: 0, fontSize: 12, lineHeight: '16px', color: 'var(--dsw-alias-label-tertiary)' },
       desc: { margin: 0, fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)' },
       error: { fontSize: 12, color: 'var(--dsw-alias-state-error-primary)' },
+      card: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 10,
+        padding: '12px 14px',
+        border: '0.5px solid var(--dsw-alias-border-l4)',
+        borderRadius: 'var(--dsw-radius-md)',
+        background: 'var(--dsw-alias-bg-layer-3)',
+      },
+      pill: {
+        fontSize: 11,
+        lineHeight: '18px',
+        padding: '0 8px',
+        borderRadius: 999,
+        background: 'var(--dsw-alias-bg-layer-1)',
+        color: 'var(--dsw-alias-label-secondary)',
+      },
     };
 
     /** Card shown on the plugin's own settings page (plugins.bundle.config slot). */
@@ -169,6 +222,10 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = React.useState('');
       const [saveError, setSaveError] = React.useState('');
       const [mcpStatus, setMcpStatus] = React.useState('idle');
+      const [updateInfo, setUpdateInfo] = React.useState(null);
+      const [updateChecking, setUpdateChecking] = React.useState(false);
+      const [updateResult, setUpdateResult] = React.useState(null);
+      const [updateRunning, setUpdateRunning] = React.useState(false);
 
       const load = React.useCallback(async () => {
         const result = await readStatus();
@@ -221,6 +278,43 @@ window.__ModuleLoader__.load({
         }
       }, [draft, busy, save, load]);
 
+      const checkUpdate = React.useCallback(async () => {
+        setUpdateChecking(true);
+        try {
+          const response = await fetch(UPDATE_CHECK_URL, {
+            headers: { accept: 'application/json' },
+            signal: AbortSignal.timeout(UPDATE_CHECK_TIMEOUT_MS),
+          });
+          const parsed = await response.json().catch(() => null);
+          setUpdateInfo(parsed ?? { ok: false, error: `http-${String(response.status)}` });
+        } catch (error) {
+          setUpdateInfo({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        } finally {
+          setUpdateChecking(false);
+        }
+      }, []);
+
+      const runUpdate = React.useCallback(async () => {
+        setUpdateRunning(true);
+        try {
+          const response = await fetch(UPDATE_RUN_URL, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-dsh-openalex4dsh': '1',
+            },
+            body: '{}',
+            signal: AbortSignal.timeout(UPDATE_RUN_TIMEOUT_MS),
+          });
+          const parsed = await response.json().catch(() => null);
+          setUpdateResult(parsed ?? { ok: false, message: `http-${String(response.status)}` });
+        } catch (error) {
+          setUpdateResult({ ok: false, message: error instanceof Error ? error.message : String(error) });
+        } finally {
+          setUpdateRunning(false);
+        }
+      }, []);
+
       if (props.view === 'summary') return t('description');
 
       const configured = status?.configured === true;
@@ -240,6 +334,44 @@ window.__ModuleLoader__.load({
           : mcpStatus === 'fail'
             ? t('mcpStatusFail')
             : t('mcpStatusNone');
+
+      const updateReady = updateInfo?.ok === true;
+      // Badge guard: never render `current → latest` when local is ahead of
+      // (or equal to) the registry — that reads as an update being available.
+      const updateCurrentLabel = updateInfo ? String(updateInfo.current ?? '?') : '';
+      const updateLatestShown = updateReady
+        && updateInfo.latest
+        && updateInfo.aheadOfRegistry !== true
+        && String(updateInfo.latest) !== updateCurrentLabel;
+      const updateBadge = updateInfo
+        ? updateReady
+          ? `${updateCurrentLabel}${updateLatestShown ? ` → ${String(updateInfo.latest)}` : ''}${updateInfo.aheadOfRegistry === true ? t('updateBadgeAhead') : ''}`
+          : t('updateFailed')
+        : '';
+      let updateStatusText = '';
+      if (updateResult) {
+        updateStatusText = updateResult.pendingRestart === true
+          ? t('updatePendingRestart')
+          : updateResult.ok === true
+            ? (updateResult.message || t('updateUpToDate'))
+            : `${t('updateFailed')}: ${String(updateResult.message || updateResult.error || '')}`;
+      } else if (updateInfo && !updateReady) {
+        updateStatusText = `${t('updateFailed')}: ${String(updateInfo.error ?? '')}`;
+      } else if (updateReady) {
+        if (updateInfo.hasUpdate === true) {
+          updateStatusText = `${t('updateAvailable')}: ${String(updateInfo.current ?? '?')} → ${String(updateInfo.latest)}`;
+        } else if (updateInfo.aheadOfRegistry === true) {
+          updateStatusText = t('updateAheadOfRegistry');
+        } else {
+          updateStatusText = t('updateUpToDate');
+        }
+        // Secondary git hint: shown only when npm is unreachable or behind
+        // the local version; it never decides hasUpdate.
+        if (updateInfo.gitLatest && (updateInfo.aheadOfRegistry === true || updateInfo.npmLatest == null)) {
+          updateStatusText += ` · git: ${String(updateInfo.gitLatest)}`;
+        }
+        if (updateInfo.task?.pendingRestart === true) updateStatusText = t('updatePendingRestart');
+      }
 
       return jsx.jsxs('div', {
         style: { display: 'flex', flexDirection: 'column', gap: 10 },
@@ -284,24 +416,46 @@ window.__ModuleLoader__.load({
             ]}),
             jsx.jsx('p', { style: styles.hint, children: t('keyHint') }),
           ]}),
-          jsx.jsxs('div', { style: styles.wrap, children: [
-            jsx.jsxs('div', { style: styles.head, children: [
-              jsx.jsx('span', {
-                style: styles.label,
-                children: t('mcpTitle'),
-              }),
-              jsx.jsx('span', {
-                style: styles.badge,
-                children: mcpStatusText,
-              }),
-              jsx.jsx(primitives.Button, {
-                size: 'sm',
-                disabled: mcpStatus === 'probing',
-                onClick: () => { void probeMcp(); },
-                children: t('mcpProbe'),
-              }),
-            ]}),
-            jsx.jsx('p', { style: styles.hint, children: t('mcpHint') }),
+          jsx.jsxs('div', { style: styles.card, children: [
+            jsx.jsxs('div', {
+              style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+              children: [
+                jsx.jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }, children: [
+                  jsx.jsx('span', { style: styles.label, children: t('updateTitle') }),
+                  updateBadge
+                    ? jsx.jsx('span', { style: styles.pill, children: updateBadge })
+                    : null,
+                  updateStatusText
+                    ? jsx.jsx('span', {
+                        style: {
+                          ...styles.hint,
+                          ...(updateInfo?.task?.pendingRestart === true || updateResult?.pendingRestart === true
+                            ? { color: 'var(--dsw-alias-state-warning-primary, var(--dsw-alias-label-tertiary))' }
+                            : {}),
+                        },
+                        children: updateStatusText,
+                      })
+                    : null,
+                ]}),
+                jsx.jsxs('div', { style: styles.head, children: [
+                  jsx.jsx(primitives.Button, {
+                    size: 'sm',
+                    disabled: updateChecking || updateRunning,
+                    onClick: () => { void checkUpdate(); },
+                    children: updateChecking ? t('updateChecking') : t('updateCheck'),
+                  }),
+                  updateReady && updateInfo.hasUpdate === true && updateResult?.ok !== true
+                    ? jsx.jsx(primitives.Button, {
+                        variant: 'primary',
+                        size: 'sm',
+                        disabled: updateRunning || updateChecking,
+                        onClick: () => { void runUpdate(); },
+                        children: updateRunning ? t('updateUpdating') : t('updateRun'),
+                      })
+                    : null,
+                ]}),
+              ],
+            }),
           ]}),
           errorText
             ? jsx.jsx('span', { role: 'alert', style: styles.error, children: errorText })
@@ -329,6 +483,11 @@ window.__ModuleLoader__.load({
     const ZOTERO_RPC_URL = '/api/openalex4dsh/zotero/rpc';
     const ZOTERO_EVENTS_URL = '/api/openalex4dsh/zotero/events';
     const ZOTERO_OPEN_URL = '/api/openalex4dsh/zotero/open';
+    // Server session state resource: `highlights` carries every session
+    // highlight; entries without `savedAs` are still unsaved. The toolbar
+    // count and the save button poll this to stay in step with the panel.
+    const ZOTERO_STATE_URI = 'ui://zotero/state.json';
+    const ZOTERO_UNSAVED_POLL_MS = 15_000;
     // The protocol revision the vendored panel's ext-apps SDK declares; the
     // ui/initialize reply echoes it back unchanged.
     const ZOTERO_PROTOCOL_VERSION = '2026-01-26';
@@ -336,14 +495,57 @@ window.__ModuleLoader__.load({
 
     /** Live SEP-1865 host bridges, one per mounted Zotero iframe. */
     const liveZoteroBridges = new Set();
+    /** Unsaved-count refresh callbacks, one per mounted Zotero body. */
+    const zoteroUnsavedRefreshers = new Set();
     /** Latest agent openPanel tool event, replayed to a bridge that connects late. */
     let latestZoteroAgentTool = null;
     /** The right-sidebar navigation face, captured once its services arrive. */
     let zoteroSidebarRight = null;
     /** Current DSH color scheme, mirrored from the theme service. */
     let zoteroThemeScheme = 'light';
+
+    /** DSH token → vendored-panel token map. The panel's --z-* palette
+     * references ZCode host token names (--color-*) that do not exist inside
+     * the sandboxed iframe, so without this push it permanently falls back to
+     * its built-in palette and never follows the active DSH theme. SEP-1865
+     * lets the host deliver concrete values via hostContext.styles.variables,
+     * which the panel applies onto its own documentElement. Resolved values
+     * are read once per push from the host page's computed style. */
+    function zoteroCollectThemeVariables() {
+      const source = getComputedStyle(document.documentElement);
+      const pick = (name) => {
+        const value = source.getPropertyValue(name).trim();
+        return value === '' ? undefined : value;
+      };
+      return {
+        '--color-background-primary': pick('--dsw-alias-bg-base'),
+        '--color-background-secondary': pick('--dsw-alias-bg-layer-1'),
+        '--color-background-tertiary': pick('--dsw-alias-bg-layer-2'),
+        '--color-background-ghost': pick('--dsw-alias-bg-layer-2'),
+        '--color-background-inverse': pick('--dsw-alias-brand-primary'),
+        '--color-text-primary': pick('--dsw-alias-label-primary'),
+        '--color-text-secondary': pick('--dsw-alias-label-secondary'),
+        '--color-text-tertiary': pick('--dsw-alias-label-secondary'),
+        '--color-text-inverse': pick('--dsw-alias-bg-base'),
+        '--color-text-success': pick('--dsw-alias-state-success-primary'),
+        '--color-text-warning': pick('--dsw-alias-state-warn-primary'),
+        '--color-text-danger': pick('--dsw-alias-state-error-primary'),
+        '--color-border-primary': pick('--dsw-alias-border-l1'),
+        '--color-border-secondary': pick('--dsw-alias-border-l2'),
+      };
+    }
+
+    /** Host context for the panel: scheme plus the concrete DSH colors. */
+    function zoteroBuildHostContext() {
+      return {
+        theme: zoteroThemeScheme,
+        styles: { variables: zoteroCollectThemeVariables() },
+      };
+    }
     /** Root client context, captured so the panel can reach a Session composer. */
     let zoteroClientCtx = null;
+    /** Locale binder for the Zotero tab chrome, captured while apply() lives. */
+    let zoteroTabLocale = null;
 
     /** Raw MCP RPC against the panel data plane (index.js → dsh-bridge). */
     async function zoteroPanelRpc(method, params) {
@@ -492,7 +694,7 @@ window.__ModuleLoader__.load({
             case 'ui/initialize':
               reply(id, {
                 protocolVersion: ZOTERO_PROTOCOL_VERSION,
-                hostInfo: { name: 'DeepSeek Harness', version: '0.2.5' },
+                hostInfo: { name: 'DeepSeek Harness', version: '0.2.6' },
                 hostCapabilities: {
                   openLinks: {},
                   downloadFile: {},
@@ -505,7 +707,7 @@ window.__ModuleLoader__.load({
                   logging: {},
                 },
                 hostContext: {
-                  theme: zoteroThemeScheme,
+                  ...zoteroBuildHostContext(),
                   // The tab body is a full-height pane, so the panel is always
                   // presented fullscreen. Announcing 'inline' makes the vendored
                   // panel collapse itself into a 64px "connected" chip with an
@@ -640,10 +842,12 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * The Zotero tab body: one sandboxed panel iframe. src is assigned only
-     * after the message listener is live, so the guest's first ui/initialize
-     * is never missed. keepMounted retains the iframe across collapse and
-     * session switches; the SSE stream keeps it fresh while it stays mounted.
+     * The Zotero tab body: a slim toolbar over one sandboxed panel iframe.
+     * src is assigned only after the message listener is live, so the guest's
+     * first ui/initialize is never missed. keepMounted retains the iframe
+     * across collapse and session switches; the SSE stream keeps it fresh
+     * while it stays mounted. The toolbar counts unsaved session highlights
+     * (ui://zotero/state.json); persisting them goes through highlight {action:"save"}.
      */
     function ZoteroBody(props) {
       const iframeRef = React.useRef(null);
@@ -652,6 +856,24 @@ window.__ModuleLoader__.load({
       // same iframe still resolves the live Session.
       const sessionIdRef = React.useRef(null);
       sessionIdRef.current = typeof props?.sessionId === 'string' ? props.sessionId : null;
+      const t = zoteroTabLocale === null ? (key) => key : zoteroTabLocale;
+      // Unsaved-highlight count; null until the first read lands (the button
+      // stays enabled so a stale/unknown count can never hide the action).
+      const [unsavedCount, setUnsavedCount] = React.useState(null);
+
+      const refreshUnsaved = React.useCallback(async () => {
+        try {
+          const result = await zoteroPanelRpc('resources/read', { uri: ZOTERO_STATE_URI });
+          const contents = Array.isArray(result?.contents) ? result.contents : [];
+          const text = typeof contents[0]?.text === 'string' ? contents[0].text : '';
+          const state = JSON.parse(text);
+          const highlights = Array.isArray(state?.highlights) ? state.highlights : [];
+          setUnsavedCount(highlights.filter((highlight) => !highlight?.savedAs).length);
+        } catch {
+          // Keep the last known count; the poll and the SSE hooks retry.
+        }
+      }, []);
+
       React.useEffect(() => {
         const iframe = iframeRef.current;
         if (iframe === null) return undefined;
@@ -663,17 +885,55 @@ window.__ModuleLoader__.load({
           bridge.dispose();
         };
       }, []);
-      return jsx.jsx('iframe', {
-        ref: iframeRef,
-        title: 'Zotero',
-        sandbox: 'allow-scripts allow-downloads',
-        style: {
-          display: 'block',
-          width: '100%',
-          height: '100%',
-          border: '0',
-          background: 'var(--dsw-alias-bg-base)',
-        },
+
+      // Poll while mounted; the SSE relay additionally pokes mounted bodies
+      // when highlight-relevant agent tool calls land (see apply()).
+      React.useEffect(() => {
+        const refresh = () => { void refreshUnsaved(); };
+        zoteroUnsavedRefreshers.add(refresh);
+        refresh();
+        const timer = setInterval(refresh, ZOTERO_UNSAVED_POLL_MS);
+        return () => {
+          zoteroUnsavedRefreshers.delete(refresh);
+          clearInterval(timer);
+        };
+      }, [refreshUnsaved]);
+
+      return jsx.jsxs('div', {
+        style: { display: 'flex', flexDirection: 'column', height: '100%' },
+        children: [
+          jsx.jsxs('div', {
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              flexWrap: 'wrap',
+              padding: '6px 10px',
+              borderBottom: '1px solid var(--dsw-alias-border-primary)',
+            },
+            children: [
+              unsavedCount !== null && unsavedCount > 0
+                ? jsx.jsx('span', {
+                    style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' },
+                    children: `${String(unsavedCount)} ${t('highlightsUnsavedSuffix')}`,
+                  })
+                : null,
+            ],
+          }),
+          jsx.jsx('iframe', {
+            ref: iframeRef,
+            title: 'Zotero',
+            sandbox: 'allow-scripts allow-downloads',
+            style: {
+              display: 'block',
+              width: '100%',
+              flex: 1,
+              minHeight: 0,
+              border: '0',
+              background: 'var(--dsw-alias-bg-base)',
+            },
+          }),
+        ],
       });
     }
 
@@ -709,6 +969,10 @@ window.__ModuleLoader__.load({
 
       // --- Zotero right-sidebar tab ------------------------------------
       const t = ctx.locale.bind(NS);
+      ctx.effect(() => {
+        zoteroTabLocale = t;
+        return () => { zoteroTabLocale = null; };
+      }, 'openalex4dsh: zotero tab locale');
 
       // Theme mirror: read once for the initialize handshake, then keep live
       // iframes in step via ui/notifications/host-context-changed.
@@ -719,7 +983,7 @@ window.__ModuleLoader__.load({
         } catch { /* theme not ready; light is the safe default */ }
         ctx.effect(() => ctx.on('theme/change', (snapshot) => {
           zoteroThemeScheme = snapshot?.active?.colorScheme === 'dark' ? 'dark' : 'light';
-          for (const bridge of [...liveZoteroBridges]) bridge.pushHostContext({ theme: zoteroThemeScheme });
+          for (const bridge of [...liveZoteroBridges]) bridge.pushHostContext(zoteroBuildHostContext());
         }), 'openalex4dsh: zotero theme sync');
       }
 
@@ -735,8 +999,15 @@ window.__ModuleLoader__.load({
             latestZoteroAgentTool = parsed;
             for (const bridge of [...liveZoteroBridges]) bridge.pushAgentTool(parsed);
             zoteroOpenFromTarget(document.activeElement);
+            // Highlight counts move with these calls; refresh any open body.
+            if (parsed?.name === 'highlight') {
+              for (const refresh of [...zoteroUnsavedRefreshers]) refresh();
+            }
           } else if (parsed?.type === 'resource-updated') {
             for (const bridge of [...liveZoteroBridges]) bridge.pushResourceUpdated(parsed.uri);
+            if (parsed?.uri === ZOTERO_STATE_URI) {
+              for (const refresh of [...zoteroUnsavedRefreshers]) refresh();
+            }
           }
         };
         return () => source.close();

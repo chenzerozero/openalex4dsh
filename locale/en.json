@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "OpenAlex4DSH",
-    "description": "Academic workflow: OpenAlex + OpenReview search / single-work deep dive / PDF download (with Zotero filing) / Zotero right-sidebar panel with reader and highlights / BibTeX export / entity lookup / item retyping / Zotero-visible path translation (WSL→UNC). The Zotero MCP server (openalex4zotero_stdio) mounts automatically; the settings page holds the OpenAlex API key and shows Zotero local-API reachability.",
+    "description": "Academic workflow: OpenAlex + OpenReview search / single-work deep dive / PDF download (with Zotero filing) / Zotero right-sidebar panel with reader, highlights and save-to-Zotero / BibTeX export / entity lookup / Zotero-visible path translation (WSL→UNC). The Zotero MCP server (openalex4zotero_stdio) mounts automatically; the settings page holds the OpenAlex API key and shows Zotero local-API reachability.",
     "detail": "docs/DETAIL.en.md"
   }
 }

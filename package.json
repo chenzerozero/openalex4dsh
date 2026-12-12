@@ -1,8 +1,8 @@
 {
   "name": "openalex4dsh",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "type": "module",
-  "description": "DSH plugin for academic workflows: OpenAlex + OpenReview paper search, single-work deep dive, PDF download (CVF-first, arXiv, OpenReview), Zotero filing and a right-sidebar reader panel, BibTeX export, entity lookup, Zotero item retyping, and Zotero-visible path translation.",
+  "description": "DSH plugin for academic workflows: OpenAlex + OpenReview paper search, single-work deep dive, PDF download (CVF-first, arXiv, OpenReview), Zotero filing and a right-sidebar reader panel, BibTeX export, entity lookup, and Zotero-visible path translation.",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -41,10 +41,10 @@
     "icon.svg",
     "vendor/zotero-mcp/server.mjs",
     "vendor/zotero-mcp/dsh-bridge.mjs",
+    "vendor/zotero-mcp/bridge",
     "vendor/zotero-mcp/ui/panel.html",
     "vendor/zotero-mcp/THIRD_PARTY_NOTICES.txt",
-    "vendor/zotero-mcp/LICENSE",
-    "vendor/zotero-mcp/VENDORED.md"
+    "vendor/zotero-mcp/LICENSE"
   ],
   "dsh": {
     "bundle": {
